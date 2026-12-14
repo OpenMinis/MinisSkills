@@ -22,7 +22,8 @@ Generate or edit images locally using the Google Gemini image generation API (a.
 
 ### Check API Key
 ```bash
-source /etc/profile && echo $GEMINI_API_KEY | head -c 10
+# Only reports set/unset; never print any part of the key
+source /etc/profile && [ -n "$GEMINI_API_KEY" ] && echo set || echo unset
 ```
 
 > ⚠️ Always run `source /etc/profile` first — environment variables are stored there and won't be available otherwise.
@@ -126,7 +127,7 @@ Edit the `TASKS` list at the top of the script, then run it.
 When the user makes an image generation request:
 
 1. **Understand the request** — text-to-image, image editing, or batch?
-2. **Check API key** — `source /etc/profile && echo $GEMINI_API_KEY | head -c 10`
+2. **Check API key** — `source /etc/profile && [ -n "$GEMINI_API_KEY" ] && echo set || echo unset`
 3. **Verify scripts exist** — `ls <skill-path>/nano-banana/scripts/`
 4. **If scripts are missing**, use `file_write` to recreate them from the source in this skill
 5. **Run the appropriate script**:
