@@ -183,7 +183,9 @@ def cmd_playlists(sp):
     results = sp.current_user_playlists(limit=20)
     print(f"📋 我的歌单（{results['total']} 个）：")
     for i, p in enumerate(results["items"]):
-        print(f"  {i+1}. {p['name']} ({p['tracks']['total']} 首) id:{p['id']}")
+        tracks = p.get("tracks") or p.get("items") or {}
+        total = tracks.get("total", "?")
+        print(f"  {i+1}. {p['name']} ({total} 首) id:{p['id']}")
 
 def cmd_play_playlist(sp, args):
     pid = args[0]
