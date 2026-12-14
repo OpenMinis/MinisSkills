@@ -104,44 +104,34 @@ def sign_p12(cfg, sg, root, app, bundle_id):
         ent_path = os.path.join(root, "build", "entitlements.auto.plist")
         open(ent_path, "wb").write(prov.entitlements_xml(prov.entitlements_for(profile, bundle_id)))
     env = sg.get("password_env", "IOSDEV_P12_PASS")
-    # rcodesign cannot read the password from /dev/stdin; use a 0600 temp file, delete it immediately afterwards, and keep it off the command line (ps can see that)
-    import tempfile
-    fd, pwf = tempfile.mkstemp(prefix=".pw", dir=os.path.join(root, "build")); os.chmod(pwf, 0o600)
+    # rcodesign's --p12-file path does NOT embed the leaf certificate in the CMS blob (only Apple Root + WWDR),
+    # so installd rejects the app with 0xe8008001 (issues #119/#120). Feeding the same identity as a PEM chain
+    # (leaf + key + intermediates) via --pem-file embeds it correctly. openssl also reads PBES2/AES-256 p12 files,
+    # so no legacy conversion is needed. The password goes through the environment, never the command line.
+    pem = os.path.join(root, "build", "signing.all.pem")
+    r = None
     try:
-        with os.fdopen(fd, "w") as f: f.write(os.environ[env])
         p12_path = os.path.expanduser(sg["p12"])
-        cmd = ["rcodesign", "sign", "--p12-file", p12_path,
-               "--p12-password-file", pwf, "--entitlements-xml-file", ent_path, app]
+        oenv = dict(os.environ, IOSDEV_OSSL_PASS=os.environ[env])
+        for extra in ([], ["-legacy"]):   # OpenSSL 3 needs -legacy for 3DES/RC2 p12 files exported by old keychains
+            fd = os.open(pem, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.close(fd)
+            r = subprocess.run(["openssl", "pkcs12", "-in", p12_path, "-passin", "env:IOSDEV_OSSL_PASS",
+                                "-nodes", "-out", pem] + extra, capture_output=True, text=True, env=oenv)
+            if r.returncode == 0: break
+        if r.returncode != 0:
+            sys.exit("❌ cannot read the p12 with openssl (wrong password or corrupt file):\n" + (r.stderr or "").strip())
+        cmd = ["rcodesign", "sign", "--pem-file", pem, "--entitlements-xml-file", ent_path, app]
         r = subprocess.run(cmd, capture_output=True, text=True)
-        # Apple's timestamp server is occasionally unavailable (network flakiness/TSP 502); development signing does not need a trusted timestamp, so retry without it
+        # Apple's timestamp server is occasionally unavailable (TSP 502); development signing does not need a trusted timestamp, so retry without it
         if r.returncode != 0 and "Time-Stamp Protocol" in (r.stderr or r.stdout or ""):
             print("⚠️  Apple timestamp service is misbehaving, retrying without a timestamp (development builds install fine)")
             cmd = cmd[:2] + ["--timestamp-url", "none"] + cmd[2:]
             r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0 and "incorrect password" in (r.stderr or r.stdout or "") \
-                and p12_is_pbes2(os.path.expanduser(sg["p12"])):
-            legacy = os.path.join(root, "build", "signing.legacy.p12")
-            if convert_to_legacy(os.path.expanduser(sg["p12"]), os.environ[env], legacy):
-                print("🔁 the p12 is PBES2 (AES-256), converted it to the legacy format (3DES) and re-signed")
-                cmd = ["rcodesign", "sign", "--p12-file", legacy, "--p12-password-file", pwf,
-                       "--entitlements-xml-file", ent_path, app]
-                r = subprocess.run(cmd, capture_output=True, text=True)
-
     finally:
-        try: os.remove(pwf)
+        try: os.remove(pem)
         except OSError: pass
     if r.returncode != 0:
         msg = r.stderr or r.stdout
-        if "incorrect password" in msg:
-            msg += ("\n💡 Also check the password itself: the \"password.txt\" provided by the signing service often includes the label "
-                    "(e.g. the file contains `Password: 1` while the real password is `1`), and whether the p12 is PBES2 (AES-256) — "
-                    "the script tries to convert it automatically, but conversion is impossible if the password is wrong.")
-            msg += ("\n💡 The password may actually be correct: rcodesign 0.29 cannot read a p12 in OpenSSL 3's default format (AES-256/PBKDF2), "
-                    "yet it reports 'wrong password'. If you already have a p12, convert it with the legacy algorithm and retry (see references/signing.md):\n"
-                    "   openssl pkcs12 -in my.p12 -nodes -out /tmp/all.pem\n"
-                    "   openssl pkcs12 -export -legacy -in /tmp/all.pem -out my.legacy.p12 && rm -f /tmp/all.pem\n"
-                    "   then point sign.p12 in project.yaml at my.legacy.p12;\n"
-                    "   (if you have key.pem + cert.pem instead: openssl pkcs12 -export -legacy -inkey key.pem -in cert.pem -out dev.p12)")
         sys.exit(f"❌ rcodesign signing failed:\n{msg}")
     print(f"✍️  signed with p12 | entitlements: {', '.join(sorted(plistlib.load(open(ent_path,'rb')).keys()))}")
 
