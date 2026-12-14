@@ -52,7 +52,7 @@ python3 mk.py <project dir> --install          # then install over loopback and 
 - No actool/ibtool: Storyboards and Asset Catalog compilation remain unsupported.
 
 ## Signing notes
-- `rcodesign` takes `--p12-file` + `--p12-password-file` (**it cannot read from `/dev/stdin`** — it reports "No such file"); mk.py uses a 0600 temp file and deletes it afterwards.
+- **Do not use `rcodesign --p12-file`**: it omits the leaf certificate from the CMS signature, and the device rejects the app with `ApplicationVerificationFailed 0xe8008001` (OpenMinis/MinisSkills#119, #120). Convert the p12 to a PEM chain and use `--pem-file`: `openssl pkcs12 -in dev.p12 -passin env:P -legacy -nodes -out /tmp/all.pem` (drop `-legacy` for AES-256 p12 files), then `rcodesign sign --pem-file /tmp/all.pem …`. mk.py does this in a 0600 temp file and deletes it afterwards.\n- Per-bundle entitlements (app extensions): `rcodesign sign --pem-file all.pem -e main.plist -e \"PlugIns/Share.appex:appex.plist\" Payload/App.app`. zsign applies the main entitlements to every nested bundle, so use it only as a single-bundle fallback.
 - entitlements should contain only the minimum the profile allows: `application-identifier = <team ID>.<bundle_id>`, `com.apple.developer.team-identifier`, `get-task-allow` (plus `keychain-access-groups` for wildcard profiles). Extra entries still install but the app is refused at launch.
 - **On iSH, `shutil.copy2` fails on `utime`** (FileNotFoundError), so use `copyfile` for file copies.
 - Free-account profiles last **7 days**; `doctor.py` and `mk.py --check` warn when fewer than 14 days remain.
@@ -115,7 +115,7 @@ Before the profile expires: `devsvc.py create-profile <team> <appIdId> <certId> 
 
 ## Re-signing a third-party IPA (e.g. StikPair)
 1. Unpack `Payload/X.app`, use `PlistBuddy` to change `CFBundleIdentifier` to your `XTL-…`, and if `BGTaskSchedulerPermittedIdentifiers` exists change it too (code commonly builds it dynamically as `bundleId + ".pairing"`).
-2. Drop in `embedded.mobileprovision`, generate minimal entitlements, then `rcodesign sign --p12-file … --p12-password-file … --entitlements-xml-file … X.app`.
+2. Drop in `embedded.mobileprovision`, generate minimal entitlements, then `rcodesign sign --pem-file … --entitlements-xml-file … X.app` (PEM from the p12, see above).
 3. Verify: `rcodesign print-signature-info`; package with `zip -qry`; install with `install_ipa.py`; read back with `get_apps`.
 4. Mind the license (StikPair is MIT non-commercial — personal use only).
 5. If there's a ready keychain certificate on a Mac, `codesign --sign <SHA1> --entitlements ent.plist` also works, **but if the user asked you not to borrow the Mac, do not touch that Mac's keychain/certificates/profiles**.
