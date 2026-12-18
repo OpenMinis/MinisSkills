@@ -1,17 +1,11 @@
 ---
 name: haro-memory
 description: >
-  Use HaroMemory (`haro` CLI / `haro-mcp` server) as a vectorless, single-SQLite-file,
-  Prefix-KV-Cache-native long-term memory engine inside Minis. Supports semantic cross-lingual
-  recall (CN/EN), ~1ms zero-LLM structured writes, atomic multi-turn extraction with
-  timestamp-safe conflict resolution, logical deletion (LSM tombstones), idle compaction,
-  and optional single-writer Op-Log multi-device sync across iPhone, Mac, and Android.
-  Trigger whenever the user asks to install or use HaroMemory (`haro`), wants semantic or
-  multi-hop long-term memory recall beyond literal substring search, wants to remember
-  preferences/decisions/project rules/deadlines persistently across sessions, wants to
-  resolve conflicting or outdated memories, or asks to sync agent memories across devices
-  (e.g., "用 HaroMemory 记住", "帮我回忆之前聊过的...", "装一下 haro memory",
-  "recall what we decided", "save this to HaroMemory", "sync my memories").
+  Vectorless SQLite long-term memory engine (HaroMemory / haro CLI & MCP).
+  Proactively recall past chats, preferences, decisions, or deadlines, and
+  save/update/forget/sync durable facts across sessions (CN/EN semantic recall,
+  ~1ms structured writes, LSM conflict resolution).
+triggers: [HaroMemory, haro, 记住, 回忆, recall, remember, 同步记忆]
 compatibility: >
   POSIX sh + curl + tar (works out of the box in Minis Alpine aarch64 iSH sandbox, Android
   PRoot aarch64, Linux, and macOS via static musl/native prebuilt binaries — no Rust toolchain
