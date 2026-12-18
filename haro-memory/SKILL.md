@@ -31,9 +31,21 @@ Why use `haro` alongside or beyond Minis's built-in Markdown daily logs:
 - **Automatic conflict resolution & deduplication**: supersedes outdated facts cleanly with LSM tombstones rather than letting contradictory notes pile up.
 - **Single SQLite file + zero vector DB**: runs natively inside the Minis Linux sandbox using a static `aarch64-unknown-linux-musl` binary.
 
-## 1. Install (once per sandbox)
+## 1. Storage Layout in Minis (Why `/var/minis/shared/haro-memory/`)
 
-Run the bundled installer script, which detects the sandbox architecture (Alpine `aarch64` musl, `x86_64` musl/glibc, or macOS), downloads the matching release archive from GitHub Releases, verifies its SHA-256 checksum, and installs `haro` and `haro-mcp`:
+In Minis, `/var/minis/workspace/` is **per-chat** (deleted with the chat), and `/root` (`$HOME`) is shared across chats **but wiped on Reset Rootfs and excluded from in-app backups**.
+
+To ensure memories are **shared across every chat, survive Reset Rootfs, and are included in Minis Shared Files backups**, store the HaroMemory database and non-secret config in `/var/minis/shared/haro-memory/` (falling back to `~/.haro/` on non-Minis machines):
+
+- **Database**: `/var/minis/shared/haro-memory/memory.db`
+- **Config (no secrets)**: `/var/minis/shared/haro-memory/config.json` (symlinked from `~/.haro/config.json` by `scripts/install.sh`, or passed via `HARO_CONFIG`)
+- **API Key (keep out of `/var/minis/shared/`)**: set `HARO_API_KEY` in Minis **Settings → Environment Variables** rather than writing a plaintext key into `/var/minis/shared/haro-memory/config.json`, because `shared/` is user-browsable and included in shared-file exports.
+
+> Never store `memory.db` inside `/var/minis/memory/` (reserved for Minis `.md` files and CloudKit sync) or `/var/minis/workspace/` (per-chat ephemeral).
+
+## 2. Install (once per sandbox, or after Reset Rootfs)
+
+Run the bundled installer script, which detects the sandbox architecture (Alpine `aarch64` musl, `x86_64` musl/glibc, or macOS), downloads the matching release archive from GitHub Releases, verifies its SHA-256 checksum, installs `haro` and `haro-mcp`, and prepares `/var/minis/shared/haro-memory/` + `~/.haro/config.json` symlink when running inside Minis:
 
 ```sh
 sh scripts/install.sh
@@ -45,17 +57,17 @@ Verify installation:
 haro --version
 ```
 
-If `/usr/local/bin` is not writable, the script automatically installs into `$HOME/.local/bin` — add `export PATH="$HOME/.local/bin:$PATH"` if needed.
+If `/usr/local/bin` is not writable, the script installs into `$HOME/.local/bin` — add `export PATH="$HOME/.local/bin:$PATH"` if needed.
 
-## 2. Configure `~/.haro/config.json` (keep secrets out of chat)
+## 3. Configure (keep API keys out of chat and shared files)
 
-Never paste API keys into conversation logs or commit them to files in shared folders. Guide the user to create `~/.haro/config.json` with `chmod 600` (or export `HARO_BASE_URL`, `HARO_API_KEY`, `HARO_WRITER_MODEL`, `HARO_COMPARE_MODEL` via Minis environment variables):
+1. Set **`HARO_API_KEY`** in Minis **Settings → Environment Variables** (or omit for local auth-free endpoints).
+2. Write non-secret settings to `/var/minis/shared/haro-memory/config.json` (on non-Minis machines, `~/.haro/config.json`). Because `scripts/install.sh` symlinks `~/.haro/config.json` to `/var/minis/shared/haro-memory/config.json`, `haro` and `haro-mcp` pick it up automatically in every chat:
 
 ```json
 {
-  "db": "~/.haro/memory.db",
+  "db": "/var/minis/shared/haro-memory/memory.db",
   "base_url": "https://api.example.com/v1",
-  "api_key": "YOUR_API_KEY",
   "writer_model": "deepseek-flash",
   "compare_model": "deepseek-flash",
   "namespace": "default",
@@ -66,22 +78,28 @@ Never paste API keys into conversation logs or commit them to files in shared fo
 }
 ```
 
-> **Storage safety**: Keep `"db"` at `~/.haro/memory.db` (inside the sandbox home directory) rather than `/var/minis/memory/` so live SQLite WAL files are never corrupted by external Files-app edits.
+### Optional: Register as a native Minis MCP server
 
-### Optional multi-device sync
+Minis ships with `minis-mcp-cli` (`/var/minis/mcp-servers/servers.json`). To expose HaroMemory's 7 MCP tools directly:
 
-To sync memories across iPhone, Mac, and Android without a server, add a shared folder path (`sync_dir`, e.g., an rclone-mounted remote or synced folder) and a unique `device_id` per device:
+```sh
+minis-mcp-cli add --name haro-memory --command haro-mcp --env "HARO_API_KEY=$HARO_API_KEY"
+```
+
+### Optional: Multi-device sync (`sync_dir`)
+
+To sync memories across iPhone, Mac, and Android without a server, mount a shared folder under `/var/minis/mounts/<remote>/` (e.g. iCloud Drive, Syncthing, or an rclone remote) and add `sync_dir` + a unique `device_id` per device in `config.json`:
 
 ```json
 {
-  "sync_dir": "/path/to/shared/haro-oplog",
+  "sync_dir": "/var/minis/mounts/my-drive/haro-oplog",
   "device_id": "minis-iphone"
 }
 ```
 
 Each device appends only to its own `<sync_dir>/<device_id>/ops-XXXXXX.jsonl`, avoiding SQLite lock conflicts.
 
-## 3. Core Workflows
+## 4. Core Workflows
 
 ### Recall relevant memories (`haro recall`)
 
@@ -128,8 +146,8 @@ haro compact                # Reclaim dead keywords and dirty summary blocks
 haro sync                   # Pull/push single-writer Op-Logs when sync_dir is set
 ```
 
-## 4. Privacy & Safety Rules
+## 5. Privacy & Safety Rules
 
-- **Never store secrets or sensitive PII**: do not write API keys, passwords, tokens, private keys, bank/card numbers, ID numbers, or home addresses into HaroMemory.
+- **Never store secrets or sensitive PII**: do not write API keys, passwords, tokens, private keys, bank/card numbers, ID numbers, or home addresses into HaroMemory or into `/var/minis/shared/haro-memory/config.json`.
 - **Avoid ephemeral noise**: save durable preferences, decisions, project conventions, caveats, and deadlines — not raw stack traces or transient small talk.
 - **Confirm before destructive deletes**: when forgetting a memory by ID, verify the ID via `haro recall` first so the wrong entry is never tombstoned.
