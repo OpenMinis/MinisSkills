@@ -1,0 +1,33 @@
+{
+  "skill_name": "healthvietnam-medical-guides",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "can u check who asia pacific bmi for 68kg 172cm using healthvietnam mcp",
+      "expected_output": "Calls calculate_health_metric with tool='bmi', weight_kg=68, height_cm=172 and reports WHO-APAC classification with source link and non-diagnostic disclaimer.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "calculate_health_metric",
+          "type": "contains"
+        },
+        {
+          "text": "healthvietnam.com",
+          "type": "contains"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "what clinical tools do you recommend for checking lipid panel and cardiovascular risk in vietnam?",
+      "expected_output": "Calls recommend_clinical_tools with query/lab_keys and summarizes recommended calculators and methodology URLs.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "recommend_clinical_tools",
+          "type": "contains"
+        }
+      ]
+    }
+  ]
+}
