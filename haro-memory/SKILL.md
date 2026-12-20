@@ -74,7 +74,7 @@ If `/usr/local/bin` is not writable, the script installs into `$HOME/.local/bin`
 
 ### Optional: Register as a native Minis MCP server
 
-Minis ships with `minis-mcp-cli` (`/var/minis/mcp-servers/servers.json`). To expose HaroMemory's 7 MCP tools directly:
+Minis ships with `minis-mcp-cli` (`/var/minis/mcp-servers/servers.json`). To expose HaroMemory's autonomous MCP tools (`haro_recall`, `haro_remember`; add `--expose-admin-tools` for `haro_list`/`haro_stats`/`haro_compact`/`haro_sync`):
 
 ```sh
 minis-mcp-cli add --name haro-memory --command haro-mcp --env "HARO_API_KEY=$HARO_API_KEY"
@@ -114,9 +114,9 @@ haro remember-structured \
   --keywords "PgBouncer,PostgreSQL,OrderService,connection-pool"
 ```
 
-### Multi-fact or conflict-aware write (`haro remember`)
+### Autonomous save, update, merge, or forget (`haro remember`)
 
-Use `haro remember` when capturing dense notes, multi-turn transcripts, or updates that may supersede earlier memories (pass `--session-time` whenever known so relative dates like "yesterday" or "next month" are anchored accurately):
+Use `haro remember` when capturing dense notes, multi-turn transcripts, corrections, or explicit forget requests — HaroMemory `v0.5.0` autonomously recalls related memories to handle splitting (`ADD`), profile synthesis (`MERGE`), supersession (`UPDATE`), and explicit erasure (`FORGET`/`REDACT`). Pass `--session-time` whenever known so relative dates like "yesterday" or "next month" are anchored accurately:
 
 ```sh
 haro remember --session-time "2026-12-18 20:00" --source-id "chat_42" \
