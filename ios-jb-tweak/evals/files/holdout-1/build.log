@@ -1,0 +1,11 @@
+Run make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+/Users/runner/theos/makefiles/package.mk:18: *** Unknown package scheme "roothide". Stop.
+> Making all for tweak QuietBadge…
+==> Preprocessing Tweak.x…
+==> Compiling Tweak.x (arm64e)…
+Tweak.x:3:10: fatal error: 'roothide.h' file not found
+#include <roothide.h>
+         ^~~~~~~~~~~~
+1 error generated.
+make[3]: *** [/Users/runner/theos/makefiles/instance/rules.mk:385: /Users/runner/work/QuietBadge/QuietBadge/.theos/obj/arm64e/Tweak.x.0e3a2c.o] Error 1
+Error: Process completed with exit code 2.

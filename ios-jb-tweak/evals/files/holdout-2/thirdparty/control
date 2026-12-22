@@ -1,0 +1,9 @@
+Package: com.coolguy.clipsync
+Name: ClipSync
+Version: 1.4.2
+Architecture: iphoneos-arm64
+Description: Sync your clipboard everywhere
+Maintainer: coolguy
+Author: coolguy
+Section: Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)

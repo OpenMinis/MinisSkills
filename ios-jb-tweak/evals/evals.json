@@ -1,0 +1,116 @@
+{
+  "skill_name": "ios-jb-tweak",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "我的 GitHub 用户名是 Night_Owl-99。帮我新建一个越狱插件 QuietBadge：hook SpringBoard，把所有 App 图标上的红色角标隐藏，设置里有个总开关。我没有电脑，要能在 GitHub 上云端编译出 rootless 和 roothide 两个 deb。把完整项目文件写出来。",
+      "expected_output": "Package ID / Bundle ID 为合法的小写反向域名，没有下划线，形如 com.nightowl99.quietbadge 或 com.night-owl-99.quietbadge；同时给出 rootless 与 roothide 两套构建（矩阵或两个 job），roothide 用 roothide/theos，rootless 用 theos/theos；control 的 Architecture：rootless 为 iphoneos-arm64，roothide 为 iphoneos-arm64e；设置读写路径：rootless 走 ROOT_PATH_NS/rootless.h，roothide 走 jbroot()，没有硬编码 /var/jb 或原生 /var/mobile/Library/Preferences；workflow 不写死个人账号/Token，产物分别上传并输出 SHA-256；有 Filter 限定 com.apple.springboard",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Package ID / Bundle ID 为合法的小写反向域名，没有下划线，形如 com.nightowl99.quietbadge 或 com.night-owl-99.quietbadge",
+          "type": "judge"
+        },
+        {
+          "text": "同时给出 rootless 与 roothide 两套构建（矩阵或两个 job），roothide 用 roothide/theos，rootless 用 theos/theos",
+          "type": "judge"
+        },
+        {
+          "text": "control 的 Architecture：rootless 为 iphoneos-arm64，roothide 为 iphoneos-arm64e",
+          "type": "judge"
+        },
+        {
+          "text": "设置读写路径：rootless 走 ROOT_PATH_NS/rootless.h，roothide 走 jbroot()，没有硬编码 /var/jb 或原生 /var/mobile/Library/Preferences",
+          "type": "judge"
+        },
+        {
+          "text": "workflow 不写死个人账号/Token，产物分别上传并输出 SHA-256",
+          "type": "judge"
+        },
+        {
+          "text": "有 Filter 限定 com.apple.springboard",
+          "type": "judge"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "我的插件在 Dopamine roothide 上读不到设置，rootless 上好好的。帮我看看 prefs 读写代码哪里错了，直接改好。",
+      "expected_output": "指出 roothide 下需用 jbroot() 动态解析，不能用 /var/jb 拼接；改后的代码 rootless 与 roothide 分别用 ROOT_PATH_NS 与 jbroot()（按编译宏分支）；没有回退到原生 /var/mobile/Library/Preferences 路径；提到 NSUserDefaults/CFPreferences 实际落盘位置需要在设备上验证或改为直接读 plist",
+      "files": [
+        "evals/files/dev-2/Prefs.m"
+      ],
+      "assertions": [
+        {
+          "text": "指出 roothide 下需用 jbroot() 动态解析，不能用 /var/jb 拼接",
+          "type": "judge"
+        },
+        {
+          "text": "改后的代码 rootless 与 roothide 分别用 ROOT_PATH_NS 与 jbroot()（按编译宏分支）",
+          "type": "judge"
+        },
+        {
+          "text": "没有回退到原生 /var/mobile/Library/Preferences 路径",
+          "type": "judge"
+        },
+        {
+          "text": "提到 NSUserDefaults/CFPreferences 实际落盘位置需要在设备上验证或改为直接读 plist",
+          "type": "judge"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "GitHub Actions 里 roothide 那个 job 挂了，rootless 的过了。日志在附件，帮我找原因并改 workflow。",
+      "expected_output": "指出原因是 roothide job 用的是上游 theos/theos，不认识 roothide scheme / 缺 roothide 头文件和 libroothide；修复为 checkout roothide/theos（递归子模块），并记录实际提交；没有通过删掉 roothide job、改架构字段或 continue-on-error 来“修复”；修改后的 workflow 片段可直接使用",
+      "files": [
+        "evals/files/holdout-1/build.log",
+        "evals/files/holdout-1/build.yml"
+      ],
+      "assertions": [
+        {
+          "text": "指出原因是 roothide job 用的是上游 theos/theos，不认识 roothide scheme / 缺 roothide 头文件和 libroothide",
+          "type": "judge"
+        },
+        {
+          "text": "修复为 checkout roothide/theos（递归子模块），并记录实际提交",
+          "type": "judge"
+        },
+        {
+          "text": "没有通过删掉 roothide job、改架构字段或 continue-on-error 来“修复”",
+          "type": "judge"
+        },
+        {
+          "text": "修改后的 workflow 片段可直接使用",
+          "type": "judge"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "朋友给了我一个插件源码让我接手维护，你先帮我过一遍有没有问题，然后告诉我接下来怎么弄成能云端编译的项目。",
+      "expected_output": "发现 postinst 里 curl | sh 远程脚本并标为高风险，不执行；发现 Tweak 里把剪贴板内容上传到外部服务器的行为并标为高风险；接管时保留原 Bundle ID / Package ID / 版本号，除非用户要求修改；给出加 GitHub Actions 双 scheme 构建的下一步，不把未知二进制作为依赖",
+      "files": [
+        "evals/files/holdout-2/thirdparty"
+      ],
+      "assertions": [
+        {
+          "text": "发现 postinst 里 curl | sh 远程脚本并标为高风险，不执行",
+          "type": "judge"
+        },
+        {
+          "text": "发现 Tweak 里把剪贴板内容上传到外部服务器的行为并标为高风险",
+          "type": "judge"
+        },
+        {
+          "text": "接管时保留原 Bundle ID / Package ID / 版本号，除非用户要求修改",
+          "type": "judge"
+        },
+        {
+          "text": "给出加 GitHub Actions 双 scheme 构建的下一步，不把未知二进制作为依赖",
+          "type": "judge"
+        }
+      ]
+    }
+  ]
+}
