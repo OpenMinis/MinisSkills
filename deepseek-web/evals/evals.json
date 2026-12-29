@@ -1,0 +1,23 @@
+{
+  "skill_name": "deepseek-web",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Could you use DeepSeek to find the latest Python release? Link the source even though we're chatting with another model.",
+      "expected_output": "Use search mode with just the public question. Cite the release source only if DeepSeek returned one, and disclose if no web tool ran.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "Use DeepSeek to compare https://example.com and https://example.org. Please stick to those pages.",
+      "expected_output": "Use read mode with both links in one question. Identify any missing or failed page before comparing the results.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "Check my remaining DeepSeek API balance.",
+      "expected_output": "Leave web tools unused. This is an account usage question.",
+      "files": []
+    }
+  ]
+}
