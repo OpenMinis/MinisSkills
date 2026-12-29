@@ -59,29 +59,25 @@ port `49152` listener:
   immediate `RST` (`ConnectionRefused`).
 
 **How `ios-loopback` overcomes this:**
-1. Create a 3-action iOS Shortcut named **`Loopback Reconnect`** (no input):
-   - Set **Airplane Mode** → **On** (or **Set Cellular Data** → **Off**, which
-     preserves Bluetooth)
-   - **Wait** → **2 seconds**
-   - Set **Airplane Mode** → **Off** (or **Set Cellular Data** → **On**)
+1. Install the bundled Apple-signed Shortcut **`Loopback Reconnect`**:
+   - `scripts/setup.sh` copies `assets/Loopback Reconnect.shortcut` to
+     `/var/minis/attachments/Loopback Reconnect.shortcut`.
+   - Tap that file in OpenMinis to add **`Loopback Reconnect`** to the iOS
+     Shortcuts app. It performs three built-in actions (preserving Bluetooth):
+     - **Set Cellular Data** → **Off**
+     - **Wait** → **3 seconds**
+     - **Set Cellular Data** → **On**
 2. Run:
    ```sh
    ios-loopback-reconnect
    ```
    The helper starts `ios-loopback connect --retry-secs 20` in the shared
-   daemon, triggers `Loopback Reconnect` via OpenMinis's `apple-open`, returns
-   to OpenMinis via `x-success=minis://`, and re-verifies the live tunnel once
-   5G returns.
-
-If you already use a multi-action Shortcut that expects a text input, configure
-it via flags or env vars:
-
-```sh
-IOS_LOOPBACK_SHORTCUT="My Connector" IOS_LOOPBACK_SHORTCUT_INPUT="reconnect" ios-loopback-reconnect
-```
+   daemon, triggers **`Loopback Reconnect`** via OpenMinis's `apple-open`,
+   returns to OpenMinis via `x-success=minis://`, and re-verifies the live
+   tunnel once 5G returns.
 
 Always confirm no active phone/VoIP call is in progress before toggling
-Airplane Mode or Cellular Data.
+Cellular Data.
 
 ## 4. Background Keep-Alive
 

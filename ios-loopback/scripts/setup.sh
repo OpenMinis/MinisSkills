@@ -107,5 +107,12 @@ ln -sf "$SCRIPT_DIR/reconnect.sh" "$TARGET_RECONNECT"
 echo "Installed: $TARGET_BIN"
 echo "Installed: $TARGET_RECONNECT -> $SCRIPT_DIR/reconnect.sh"
 echo "Config dir: $CONF_DIR (mode 0700)"
+
+SHORTCUT_SRC="$SCRIPT_DIR/../assets/Loopback Reconnect.shortcut"
+if [ -f "$SHORTCUT_SRC" ] && [ -d /var/minis/attachments ]; then
+  cp "$SHORTCUT_SRC" "/var/minis/attachments/Loopback Reconnect.shortcut"
+  echo "Shortcut staged: /var/minis/attachments/Loopback Reconnect.shortcut (tap in Minis to install 'Loopback Reconnect' for 5G reconnect)"
+fi
+
 echo "Place your Remote Pairing file at: $CONF_DIR/pairing.plist (chmod 600)"
 "$TARGET_BIN" doctor || true

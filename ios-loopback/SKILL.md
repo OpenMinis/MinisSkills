@@ -1,17 +1,16 @@
 ---
 name: ios-loopback
 description: >
-  On-device iOS Remote Pairing + RSD persistent tunnel toolchain for Minis/iSH
-  and local-loopback agents — zero Python/Node runtime dependencies, single
-  static ARM64 musl binary with a persistent tunnel daemon, CLI, and STDIO MCP
-  server. Works on Wi-Fi AND pure cellular (5G) via a one-time 2–3s offline
-  window. Trigger whenever the user asks to inspect or control this iPhone
+  On-device iOS Remote Pairing + RSD persistent tunnel for Minis/iSH (本地回环、
+  电池循环、已装应用、描述文件、虚拟定位、截屏、syslog、挂载隧道) — zero
+  Python/Node deps, single static ARM64 binary with persistent daemon, CLI,
+  STDIO MCP, and bundled 5G reconnect Shortcut. Works on Wi-Fi and pure
+  cellular (5G) via a 2–3s offline window with Quantumult X, LocalDevVPN, or
+  Surge. Trigger whenever the user asks to inspect or control this iPhone
   without a Mac: check real battery health/cycle count, list/install/uninstall
   apps or provisioning profiles, inspect app sandboxes or AFC files, read live
   syslog, simulate GPS location, take a system screenshot, launch an app by
-  bundle ID, check RSD services, or connect/troubleshoot the local loopback
-  Remote Pairing tunnel (Quantumult X, LocalDevVPN, Surge). Triggers: ios-loopback,
-  本地回环, Remote Pairing, RSD, 电池循环, 虚拟定位, 查已装应用, 挂载隧道.
+  bundle ID, list RSD services, or troubleshoot the local loopback tunnel.
 compatibility: "iOS 18.0+ (verified on iOS 27.3.1) · Minis/iSH (Alpine aarch64) · Zero Python/Node deps · Loopback VPN (Quantumult X, LocalDevVPN, or Surge >=5.23)"
 ---
 
@@ -57,12 +56,20 @@ window, then keep reusing it after 5G returns.
 
 First time in a fresh sandbox, run the installer — it downloads the latest
 CI-built release binary, verifies it against the release's `SHA256SUMS.txt`,
-and links `/usr/local/bin/ios-loopback` (see `references/PROVENANCE.md` for
-source repository, version pinning, and attestation verification):
+links `/usr/local/bin/ios-loopback` + `/usr/local/bin/ios-loopback-reconnect`,
+and stages the bundled signed iOS Shortcut (`assets/Loopback Reconnect.shortcut`)
+into `/var/minis/attachments/Loopback Reconnect.shortcut` (see
+`references/PROVENANCE.md` for source repository, version pinning, and
+attestation verification):
 
 ```sh
 sh scripts/setup.sh
 ```
+
+For **pure cellular (5G)** automatic reconnect, present
+`/var/minis/attachments/Loopback Reconnect.shortcut` to the user once so they
+can tap to install **`Loopback Reconnect`** into the iOS Shortcuts app (no
+manual editing or environment variables required).
 
 To pin a specific release tag, set `IOS_LOOPBACK_VERSION=v0.1.0` (or pass
 `--version v0.1.0`); to install a locally compiled binary instead, pass
@@ -84,15 +91,18 @@ To pin a specific release tag, set `IOS_LOOPBACK_VERSION=v0.1.0` (or pass
      `remotepairingdeviced` rejects cellular loopback handshakes with
      `ConnectionRefused`. Run the smart reconnect helper — it reuses a live
      tunnel, tries Wi-Fi direct connect first, and on pure cellular starts a
-     retry loop while triggering your reconnect iOS Shortcut via `apple-open`
-     (default `Loopback Reconnect`, returning via `minis://`):
+     retry loop while triggering the bundled **`Loopback Reconnect`** Shortcut
+     via `apple-open` (returning via `minis://`):
      ```sh
      ios-loopback-reconnect
      ```
-     Without a Shortcut, run `ios-loopback connect --retry-secs 20` and toggle
-     Cellular Data or Airplane Mode manually for 2–3 seconds. Enable OpenMinis
-     **Enhanced Background Execution** if the workflow switches to other apps
-     so iOS does not suspend the daemon.
+     If the user has not installed **`Loopback Reconnect`** yet, offer
+     `/var/minis/attachments/Loopback Reconnect.shortcut` (copied from
+     `assets/Loopback Reconnect.shortcut` by `setup.sh`) for one-tap import, or
+     run `ios-loopback-reconnect --no-shortcut` and ask them to toggle Cellular
+     Data manually for 2–3 seconds. Enable OpenMinis **Enhanced Background
+     Execution** if the workflow switches to other apps so iOS does not suspend
+     the daemon.
 3. **Run the requested command** (all commands emit JSON on stdout):
    ```sh
    ios-loopback info

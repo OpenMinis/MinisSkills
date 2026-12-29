@@ -30,11 +30,9 @@ environment variables:
 
 | Command | Description |
 | --- | --- |
-| `ios-loopback-reconnect` | Reuses live tunnel if connected; else tries Wi-Fi direct connect; on cellular `ConnectionRefused`, starts `connect --retry-secs 20` and triggers the configured iOS Shortcut via `apple-open`, then re-verifies tunnel after cellular returns. |
-| `ios-loopback-reconnect --shortcut "My Shortcut" --input reconnect` | Uses a custom Shortcut with text input. |
+| `ios-loopback-reconnect` | Reuses live tunnel if connected; else tries Wi-Fi direct connect; on cellular `ConnectionRefused`, starts `connect --retry-secs 20` and triggers the bundled **`Loopback Reconnect`** iOS Shortcut (`assets/Loopback Reconnect.shortcut`) via `apple-open`, then re-verifies tunnel after cellular returns. |
 | `ios-loopback-reconnect --force` | Forces a fresh tunnel even if currently connected. |
-
-Env vars: `IOS_LOOPBACK_SHORTCUT` (default `Loopback Reconnect`), `IOS_LOOPBACK_SHORTCUT_INPUT` (default empty / no input), `IOS_LOOPBACK_CALLBACK_SCHEME` (default `minis`), `IOS_LOOPBACK_RETRY_SECS` (default `20`).
+| `ios-loopback-reconnect --no-shortcut` | Starts the 20 s retry window without launching Shortcuts (for manual Cellular Data toggle). |
 
 ## Read-Only Diagnostics (No DDI Required)
 

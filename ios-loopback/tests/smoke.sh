@@ -39,9 +39,11 @@ if grep -rnE '00008150-|BEGIN PRIVATE KEY|SignOs 连接助手|Yao iPhone' "$SKIL
   exit 1
 fi
 
-echo "[5/5] Checking required reference files..."
-for f in references/LOOPBACK_SETUP.md references/COMMANDS.md references/PROVENANCE.md; do
+echo "[5/5] Checking required reference files and signed shortcut asset..."
+for f in references/LOOPBACK_SETUP.md references/COMMANDS.md references/PROVENANCE.md "assets/Loopback Reconnect.shortcut"; do
   [ -f "$SKILL_DIR/$f" ] || { echo "FAIL: missing $f" >&2; exit 1; }
 done
+MAGIC="$(head -c 4 "$SKILL_DIR/assets/Loopback Reconnect.shortcut")"
+[ "$MAGIC" = "AEA1" ] || { echo "FAIL: bundled shortcut is not Apple AEA1 signed (magic=$MAGIC)" >&2; exit 1; }
 
 echo "PASS: ios-loopback skill passes all MinisSkills PR smoke checks."
