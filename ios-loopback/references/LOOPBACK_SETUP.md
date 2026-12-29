@@ -76,8 +76,8 @@ port `49152` listener:
    returns to OpenMinis via `x-success=minis://`, and re-verifies the live
    tunnel once 5G returns.
 
-Always confirm no active phone/VoIP call is in progress before toggling
-Cellular Data.
+Toggling Cellular Data preserves Bluetooth and carrier voice calls, but pauses
+mobile data (including VoIP calls) for ~3 seconds while establishing the tunnel.
 
 ## 4. Background Keep-Alive
 
