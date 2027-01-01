@@ -1032,7 +1032,8 @@ const DEFAULT_MAX_MB = 16;
 const HELP = [
   'Usage:',
   '  node office.js info [--max-mb N] <file.docx|xlsx|pptx|epub>',
-  '  node office.js extract [--sheet NAME|INDEX] [--format md|csv|json] [--max-mb N] <file>',
+  '  node office.js extract [--format md|json|csv] [--sheet NAME|INDEX] [--max-mb N] <file>',
+  'Notes: --format json works for all formats; --format csv and --sheet apply to .xlsx only.',
 ].join('\n');
 
 function createZipReader(buf, maxBytes, sleepFn) {
@@ -1154,14 +1155,14 @@ function extractDocxParagraphText(pNode) {
 
 function extractDocxParagraphBlock(pNode) {
   const txt = extractDocxParagraphText(pNode).trim();
-  if (!txt) return '';
+  if (!txt) return null;
   const pPr = xmlFindFirst(pNode, 'pPr');
   const pStyle = pPr ? xmlFindFirst(pPr, 'pStyle') : null;
   const styleVal = (pStyle && pStyle.attrs.val) ? pStyle.attrs.val : '';
   const hMatch = /^Heading([1-6])$/i.exec(styleVal) || /^([1-6])$/.exec(styleVal);
-  if (hMatch) return `${'#'.repeat(Number(hMatch[1]))} ${txt}`;
-  if (pPr && xmlFindFirst(pPr, 'numPr')) return `- ${txt}`;
-  return txt;
+  if (hMatch) return { type: 'heading', level: Number(hMatch[1]), text: txt };
+  if (pPr && xmlFindFirst(pPr, 'numPr')) return { type: 'list', text: txt };
+  return { type: 'paragraph', text: txt };
 }
 
 const DOCX_TRANSPARENT = new Set(['sdt', 'sdtContent', 'customXml', 'smartTag', 'ins']);
@@ -1214,20 +1215,29 @@ function walkDocxBlocks(container, blocks) {
         const tcs = collectDocxDirect(tr, 'tc');
         if (tcs.length) rows.push(tcs.map(extractDocxCellContent));
       }
-      if (rows.length) blocks.push(formatMdTable(rows));
+      if (rows.length) blocks.push({ type: 'table', rows });
     } else if (DOCX_TRANSPARENT.has(ch.local)) {
       walkDocxBlocks(ch, blocks);
     }
   }
 }
 
-async function extractDocx(zr) {
+async function extractDocx(zr, format) {
   const docXml = await zr.readText('word/document.xml');
   const root = parseXml(docXml);
   const body = xmlFindFirst(root, 'body') || root;
   const blocks = [];
   walkDocxBlocks(body, blocks);
-  return blocks.join('\n\n');
+  if (format === 'json') {
+    const tables = blocks.filter((b) => b.type === 'table').map((b) => b.rows);
+    return JSON.stringify({ type: 'docx', blocks, tables }, null, 2);
+  }
+  return blocks.map((b) => {
+    if (b.type === 'heading') return `${'#'.repeat(b.level)} ${b.text}`;
+    if (b.type === 'list') return `- ${b.text}`;
+    if (b.type === 'table') return formatMdTable(b.rows);
+    return b.text;
+  }).join('\n\n');
 }
 
 // ---- XLSX ----
@@ -1435,11 +1445,11 @@ function numericPathSort(a, b) {
   return na - nb || a.localeCompare(b);
 }
 
-async function extractPptx(zr) {
-  const slides = zr.list('ppt/slides/slide').filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p)).sort(numericPathSort);
-  const parts = [];
-  for (let i = 0; i < slides.length; i++) {
-    const sXml = await zr.readText(slides[i]);
+async function extractPptx(zr, format) {
+  const slidePaths = zr.list('ppt/slides/slide').filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p)).sort(numericPathSort);
+  const slides = [];
+  for (let i = 0; i < slidePaths.length; i++) {
+    const sXml = await zr.readText(slidePaths[i]);
     const doc = parseXml(sXml);
     const lines = [];
     for (const p of xmlFindAll(doc, 'p')) {
@@ -1451,11 +1461,12 @@ async function extractPptx(zr) {
     if (zr.has(notePath)) {
       const nDoc = parseXml(await zr.readText(notePath));
       const nLines = xmlFindAll(nDoc, 'p').map((p) => xmlFindAll(p, 't').map(xmlText).join('').trim()).filter(Boolean);
-      if (nLines.length) notes = `\n\n> Notes: ${nLines.join(' ')}`;
+      if (nLines.length) notes = nLines.join(' ');
     }
-    parts.push(`## Slide ${i + 1}\n\n${lines.join('\n')}${notes}`);
+    slides.push({ slide: i + 1, lines, notes });
   }
-  return parts.join('\n\n');
+  if (format === 'json') return JSON.stringify({ type: 'pptx', slides }, null, 2);
+  return slides.map((s) => `## Slide ${s.slide}\n\n${s.lines.join('\n')}${s.notes ? `\n\n> Notes: ${s.notes}` : ''}`).join('\n\n');
 }
 
 // ---- EPUB ----
@@ -1505,16 +1516,20 @@ async function listEpubChapters(zr) {
   return { title: titleNode ? xmlText(titleNode).trim() : '', chapters };
 }
 
-async function extractEpub(zr) {
+async function extractEpub(zr, format) {
   const { title, chapters } = await listEpubChapters(zr);
-  const out = [];
-  if (title) out.push(`# ${title}`);
-  for (const chPath of chapters) {
+  const items = [];
+  for (let idx = 0; idx < chapters.length; idx++) {
+    const chPath = chapters[idx];
     const xhtml = await zr.readText(chPath);
     if (!xhtml) continue;
-    const txt = stripXhtmlToText(xhtml);
-    if (txt) out.push(txt);
+    const text = stripXhtmlToText(xhtml);
+    if (text) items.push({ index: items.length + 1, path: chPath, text });
   }
+  if (format === 'json') return JSON.stringify({ type: 'epub', title, chapters: items }, null, 2);
+  const out = [];
+  if (title) out.push(`# ${title}`);
+  for (const item of items) out.push(item.text);
   return out.join('\n\n');
 }
 
@@ -1523,19 +1538,30 @@ async function main(rt) {
   if (!cmd || cmd === '-h' || cmd === '--help') { console.log(HELP); return; }
   if (cmd !== 'info' && cmd !== 'extract') throw new Error(`unknown subcommand '${cmd}' (run with -h)`);
 
-  let maxMb = DEFAULT_MAX_MB, sheetSel = null, format = 'md';
+  let maxMb = DEFAULT_MAX_MB, sheetSel = null, format = 'md', formatSet = false;
   const pos = [];
+  let endOpts = false;
   for (let i = 1; i < rt.args.length; i++) {
     const a = rt.args[i];
-    if (a === '--max-mb') maxMb = parseLimitMb(rt.args[++i], DEFAULT_MAX_MB, 64);
-    else if (a === '--sheet') sheetSel = rt.args[++i] ?? '';
-    else if (a === '--format') format = (rt.args[++i] || '').toLowerCase();
-    else if (a.startsWith('-')) throw new Error(`unsupported option '${a}' (run with -h)`);
+    if (!endOpts && a === '--') { endOpts = true; continue; }
+    if (!endOpts && (a === '-h' || a === '--help')) { console.log(HELP); return; }
+    if (!endOpts && a === '--max-mb') maxMb = parseLimitMb(rt.args[++i], DEFAULT_MAX_MB, 64);
+    else if (!endOpts && a === '--sheet') {
+      if (i + 1 >= rt.args.length) throw new Error('--sheet requires a sheet name or 1-based index');
+      sheetSel = rt.args[++i];
+    } else if (!endOpts && a === '--format') {
+      if (i + 1 >= rt.args.length) throw new Error('--format requires md, json, or csv');
+      format = rt.args[++i].toLowerCase();
+      formatSet = true;
+    } else if (!endOpts && a.startsWith('-')) throw new Error(`unsupported option '${a}' (run with -h)`);
     else pos.push(a);
   }
   if (pos.length !== 1) throw new Error(HELP);
   if (format !== 'md' && format !== 'csv' && format !== 'json') {
-    throw new Error(`unsupported --format '${format}' (use md, csv, or json)`);
+    throw new Error(`unsupported --format '${format}' (use md, json, or csv)`);
+  }
+  if (cmd === 'info' && (formatSet || sheetSel !== null)) {
+    throw new Error("'--format' and '--sheet' are only valid with 'extract'");
   }
 
   const buf = await rt.readFile(pos[0]);
@@ -1555,11 +1581,16 @@ async function main(rt) {
     return;
   }
 
+  if (type !== 'xlsx') {
+    if (sheetSel !== null) throw new Error(`'--sheet' is only supported for .xlsx files (got .${type})`);
+    if (format === 'csv') throw new Error(`'--format csv' is only supported for .xlsx files (got .${type}; use md or json)`);
+  }
+
   let output = '';
-  if (type === 'docx') output = await extractDocx(zr);
+  if (type === 'docx') output = await extractDocx(zr, format);
   else if (type === 'xlsx') output = await extractXlsx(zr, sheetSel, format);
-  else if (type === 'pptx') output = await extractPptx(zr);
-  else if (type === 'epub') output = await extractEpub(zr);
+  else if (type === 'pptx') output = await extractPptx(zr, format);
+  else if (type === 'epub') output = await extractEpub(zr, format);
   console.log(output);
 }
 

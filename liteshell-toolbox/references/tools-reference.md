@@ -1,8 +1,6 @@
 # LiteShell Toolbox — Detailed Tool Reference
 
-All scripts are self-contained and run identically via `node <skill-dir>/scripts/<tool>.js` on Minis LiteShell (`allowJs` enabled; note that `js`/`node` runs with full provider privileges, not sandboxed) and Node.js 18+.
-
-> **Help flag note**: Pass `-h` for universal compatibility across all LiteShell versions. LiteShell `v1.3.5+` also forwards `node <script> --help` to the script (older versions intercept bare `--help`).
+All scripts are self-contained and run identically via `node <skill-dir>/scripts/<tool>.js` on Minis LiteShell (`allowJs` enabled; full provider privileges, not sandboxed) and Node.js 18+. Pass `-h` (or `--help` on LiteShell `v1.3.5+` / Node.js) on any script or subcommand to print usage.
 
 ---
 
@@ -43,16 +41,17 @@ node scripts/tar.js gunzip [-f|--force] [--max-mb N] <in.gz> <out_file>
 
 ```sh
 node scripts/office.js info [--max-mb N] <file.docx|xlsx|pptx|epub>
-node scripts/office.js extract [--sheet NAME|INDEX] [--format md|csv|json] [--max-mb N] <file>
+node scripts/office.js extract [--format md|json|csv] [--sheet NAME|INDEX] [--max-mb N] <file>
 ```
 
-- **`.docx`**: extracts headings (`Heading1..6`), paragraphs, list items, and Markdown pipe tables—including block-level and cell-level `<w:sdt>` content controls and inline rendering of nested `<w:tbl>` tables inside cells—while skipping deleted tracked revisions (`<w:del>`).
+- `--format md` (default) and `--format json` work for **all 4 formats**. `--format csv` and `--sheet` apply to `.xlsx` only (rejected with a non-zero error on other formats or with `info`).
+- **`.docx`**: extracts headings (`Heading1..6`), paragraphs, list items, and tables—including block-level and cell-level `<w:sdt>` content controls and inline rendering of nested `<w:tbl>` tables—while skipping deleted revisions (`<w:del>`). `--format json` emits `{ type: "docx", blocks, tables }`.
 - **`.xlsx`**: lists sheets with `info`; extracts a single sheet (`--sheet Sales` or `--sheet 1`, 1-based) or all sheets as `md`, `csv`, or `json`.
-  - In `json` mode, numeric cells emit native JSON `number` values (integers exceeding `Number.MAX_SAFE_INTEGER` are preserved as exact strings to prevent precision loss), booleans emit `boolean`, date/time-formatted cells (via `xl/styles.xml` and `date1904`) emit timezone-less ISO-8601 wall-clock strings (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, or `HH:MM:SS` for pure time serials `0 <= serial < 1`), and duplicate header names are deduplicated (`Amount`, `Amount_2`, ...) so no columns are lost.
-  - Merged cells: in OOXML only the top-left cell of a merged range stores a value; secondary cells in the merge emit empty values (`""`).
-- **`.pptx`**: extracts slides in numerical order plus speaker notes (`notesSlideN.xml`).
-- **`.epub`**: parses `META-INF/container.xml` → OPF manifest/spine → extracts chapters in reading order.
-- Security: default `--max-mb 16` (max `64`), rejects ZIP traversal in internal rels/OPF paths, ignores XML DTD/entity definitions (no XXE / Billion Laughs).
+  - In `json` mode, numeric cells emit native JSON `number` values (integers exceeding `Number.MAX_SAFE_INTEGER` are preserved as exact strings), booleans emit `boolean`, date/time-formatted cells (via `xl/styles.xml` and `date1904`) emit timezone-less ISO-8601 wall-clock strings (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, or `HH:MM:SS` for pure time serials `0 <= serial < 1`), and duplicate headers are deduplicated (`Amount`, `Amount_2`, ...).
+  - Merged cells: only the top-left cell of a merged range stores a value in OOXML; secondary cells emit `""`.
+- **`.pptx`**: extracts slides in numerical order plus speaker notes (`notesSlideN.xml`). `--format json` emits `{ type: "pptx", slides: [{ slide, lines, notes }] }`.
+- **`.epub`**: parses `META-INF/container.xml` → OPF manifest/spine in reading order. `--format json` emits `{ type: "epub", title, chapters: [{ index, path, text }] }`.
+- Security: default `--max-mb 16` (max `64`), rejects ZIP traversal in internal rels/OPF paths, disables XML DTD/entity expansion (no XXE / Billion Laughs).
 
 ---
 

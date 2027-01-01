@@ -538,10 +538,28 @@ async function readInputBytes(rt, fileArg) {
   return await rt.readFile(fileArg);
 }
 
+const CRYPTO_CMDS = new Set([
+  'hash', 'hmac', 'jwt', 'url-encode', 'url-decode',
+  'b64url-encode', 'b64url-decode', 'hex', 'uuid', 'rand',
+]);
+const CRYPTO_TEXT_CMDS = new Set(['url-encode', 'url-decode', 'b64url-decode']);
+
+function subcmdWantsHelp(cmd, rest) {
+  if (CRYPTO_TEXT_CMDS.has(cmd)) {
+    return rest.length === 1 && (rest[0] === '-h' || rest[0] === '--help');
+  }
+  for (const a of rest) {
+    if (a === '--') return false;
+    if (a === '-h' || a === '--help') return true;
+  }
+  return false;
+}
+
 async function main(rt) {
   const cmd = rt.args[0];
   const rest = rt.args.slice(1);
   if (!cmd || cmd === '-h' || cmd === '--help') { console.log(HELP); return; }
+  if (CRYPTO_CMDS.has(cmd) && subcmdWantsHelp(cmd, rest)) { console.log(HELP); return; }
 
   if (cmd === 'hash') {
     const alg = (rest[0] || '').toLowerCase();

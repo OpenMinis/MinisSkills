@@ -999,16 +999,24 @@ async function cmdUnpack(rt, rest) {
   console.log(`Unpacked ${fileCount} files (${extractedBytes} bytes) -> ${pos[1] || '.'}`);
 }
 
+function hasHelpFlag(args) {
+  for (const a of args) {
+    if (a === '--') return false;
+    if (a === '-h' || a === '--help') return true;
+  }
+  return false;
+}
+
 async function main(rt) {
   const cmd = rt.args[0];
+  const rest = rt.args.slice(1);
   if (!cmd || cmd === '-h' || cmd === '--help') {
     console.log(HELP);
-  } else if (cmd === 'pack') {
-    await cmdPack(rt, rt.args.slice(1));
-  } else if (cmd === 'list') {
-    await cmdList(rt, rt.args.slice(1));
-  } else if (cmd === 'unpack') {
-    await cmdUnpack(rt, rt.args.slice(1));
+  } else if (cmd === 'pack' || cmd === 'list' || cmd === 'unpack') {
+    if (hasHelpFlag(rest)) { console.log(HELP); return; }
+    if (cmd === 'pack') await cmdPack(rt, rest);
+    else if (cmd === 'list') await cmdList(rt, rest);
+    else await cmdUnpack(rt, rest);
   } else {
     throw new Error(`unknown subcommand '${cmd}' (run with -h)`);
   }
