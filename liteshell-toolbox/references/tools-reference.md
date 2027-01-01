@@ -1,0 +1,139 @@
+# LiteShell Toolbox — Detailed Tool Reference
+
+All scripts are self-contained and run identically via `node <skill-dir>/scripts/<tool>.js` on Minis LiteShell (`allowJs` enabled) and Node.js 18+.
+
+---
+
+## 1. `zip.js` — ZIP Archives (Store + RFC 1951 Deflate)
+
+```sh
+node scripts/zip.js pack [-0|--store] <archive.zip> <path...>
+node scripts/zip.js list <archive.zip>
+node scripts/zip.js unpack [-f|--force] [--max-mb N] <archive.zip> [dest_dir]
+```
+
+- Automatically falls back to Store (`method 0`) when Deflate does not shrink a file (e.g., images, random binary, `< 16 B`).
+- Skips symlinks and skips the output archive itself during `pack`; rejects duplicate archive entry names.
+- Pre-validates all Central Directory entries before writing on `unpack`: rejects Zip-Slip, Unix symlinks (`0o120000`), special file types, encrypted entries, ZIP64, and CRC-32 / size mismatches.
+- Default extraction limit: `--max-mb 32` (max `128`), `10,000` entries.
+
+---
+
+## 2. `tar.js` — TAR, TAR.GZ, TGZ, and GZIP
+
+```sh
+node scripts/tar.js pack [-z|--gzip] <archive.tar[.gz]> <path...>
+node scripts/tar.js list [--max-mb N] <archive.tar[.gz]>
+node scripts/tar.js unpack [-f|--force] [--max-mb N] <archive.tar[.gz]> [dest_dir]
+node scripts/tar.js gzip <in_file> <out.gz>
+node scripts/tar.js gunzip [-f|--force] [--max-mb N] <in.gz> <out_file>
+```
+
+- `pack` enables GZIP automatically when the output filename ends with `.tar.gz`, `.tgz`, or `.gz`, and emits PAX extended headers for paths longer than 99 bytes or containing non-ASCII UTF-8 characters.
+- `list` and `unpack` auto-detect GZIP magic bytes (`1f 8b`) and parse USTAR, PAX (`x`/`g`), and GNU LongName (`L`) headers.
+- Rejects symlinks (`2`), hardlinks (`1`), device/FIFO entries, Tar-Slip paths (after PAX resolution), and GZIP CRC-32/ISIZE mismatches.
+
+---
+
+## 3. `office.js` — Offline Office & EPUB Extractor
+
+```sh
+node scripts/office.js info [--max-mb N] <file.docx|xlsx|pptx|epub>
+node scripts/office.js extract [--sheet NAME|INDEX] [--format md|csv|json] [--max-mb N] <file>
+```
+
+- **`.docx`**: headings (`Heading1..6`), paragraphs, list items, and Markdown pipe tables.
+- **`.xlsx`**: lists sheets with `info`; extracts a single sheet (`--sheet Sales` or `--sheet 1`, 1-based) or all sheets as `md`, `csv`, or `json` (first row as keys). Resolves shared strings, inline strings, booleans, and sparse column coordinates (`A1`, `AA5`).
+- **`.pptx`**: extracts slides in numerical order plus speaker notes (`notesSlideN.xml`).
+- **`.epub`**: parses `META-INF/container.xml` → OPF manifest/spine → extracts chapters in reading order.
+- Security: default `--max-mb 16` (max `64`), rejects ZIP traversal in internal rels/OPF paths, ignores XML DTD/entity definitions (no XXE / Billion Laughs).
+
+---
+
+## 4. `convert.js` — Structured Data Converter
+
+```sh
+node convert.js --from <csv|tsv|yaml|toml|ini|env|json> --to <json|csv|tsv|md|yaml|ini|env> [--no-header] [--max-mb N] [file|-]
+```
+
+- Reads a file or `stdin` (default limit `16 MB`, max nesting depth `64`).
+- Rejects prototype-polluting keys (`__proto__`, `constructor`, `prototype`).
+- **CSV / TSV**: full RFC 4180 quoted field, embedded newline, and escaped quote (`""`) support.
+- **YAML**: practical config subset (mappings, nested objects, sequences, flow `[...]`/`{...}`, block scalars `|`/`>`, quoted scalars, comments). Explicitly fails on unsupported YAML anchors (`&`/`*`), merge keys (`<<`), or custom tags (`!tag`) instead of misparsing.
+- **TOML**: tables `[a.b]`, array of tables `[[items]]`, inline tables, multiline arrays, strings, numbers, booleans.
+
+---
+
+## 5. `html2md.js` — HTML Cleaner & Extractor
+
+```sh
+node scripts/html2md.js [--mode md|meta|links|tables] [--base URL] [--max-mb N] [file|-]
+```
+
+- Shorthand flags: `--meta`, `--links`, `--tables`.
+- Strips `<script>`, `<style>`, `<noscript>`, `<template>`, `<svg>`, `<iframe>`, and `<object>`.
+- Drops unsafe `javascript:`, `vbscript:`, and `data:` URLs from links/images; resolves relative URLs safely when `--base` is supplied.
+- `--meta` extracts `<title>`, `<meta name/property>`, canonical URL, and `<script type="application/ld+json">` JSON-LD objects.
+
+---
+
+## 6. `patch.js` — Unified Diff Patcher
+
+```sh
+node scripts/patch.js [--check] [-R|--reverse] [-p N] [--dir DIR] [patch_file|-]
+```
+
+- Supports multi-file diffs, file creation (`--- /dev/null`), file deletion (`+++ /dev/null`), and `\ No newline at end of file`.
+- Auto-strips git `a/` and `b/` prefixes when `-p` is omitted.
+- **Two-phase atomic apply**: validates all target paths (contained inside `--dir`, no `..`, no symlinks) and verifies every hunk in memory before writing any file. Fails closed on any context mismatch.
+
+---
+
+## 7. `crypto.js` — Hashes, HMAC, Offline JWT, Encodings, Hex
+
+```sh
+node scripts/crypto.js hash <md5|sha1|sha256|sha512> [file|-]
+node scripts/crypto.js hmac <sha256|sha512> (--key-env VAR | <key>) [file|-]
+node scripts/crypto.js jwt [--verify-env VAR | --verify SECRET] <token|->
+node scripts/crypto.js url-encode [text|-]
+node scripts/crypto.js url-decode [text|-]
+node scripts/crypto.js b64url-encode [file|-]
+node scripts/crypto.js b64url-decode [text|-]
+node scripts/crypto.js hex [--limit N] [file|-]
+node scripts/crypto.js uuid
+node scripts/crypto.js rand <1..1024>
+```
+
+- `jwt` decodes header/payload offline, formats `iat`/`nbf`/`exp` as ISO-8601 UTC, reports `expired: true|false`, and when verifying supports `HS256`/`HS512` with constant-time comparison (explicitly rejects `alg: none` and asymmetric algs).
+- `uuid` and `rand` require a real CSPRNG (`node:crypto` or `crypto.getRandomValues`) and fail closed on LiteShell JSCore where no CSPRNG is exposed.
+
+---
+
+## 8. `gh-get.js` — Lightweight GitHub Archive Fetcher
+
+```sh
+node scripts/gh-get.js [--ref BRANCH|TAG|SHA] [--subdir PATH] [--max-mb N] [-f|--force] <owner/repo> [dest_dir]
+```
+
+- Requires network access enabled in LiteShell.
+- Strictly validates `owner/repo` and `ref`; only connects to `https://api.github.com` and `https://codeload.github.com`.
+- Uses `GITHUB_TOKEN` from environment if set (never printed or logged).
+- Strips GitHub's wrapper directory and extracts with full Zip-Slip, Zip-Bomb (`--max-mb`, default `32`), CRC-32, and no-clobber protection (repo symlinks are safely skipped).
+
+---
+
+## 9. `media-meta.js` — Media & PDF Header Inspector
+
+```sh
+node scripts/media-meta.js [--max-mb N] <file>
+```
+
+- Outputs JSON with `file`, `sizeBytes`, `format`, and format-specific fields:
+  - **PNG**: `width`, `height`, `bitDepth`, `colorType`
+  - **JPEG**: `width`, `height`, `exif` (`make`, `model`, `dateTime`, `orientation`)
+  - **WebP**: `variant` (`VP8`/`VP8L`/`VP8X`), `width`, `height`
+  - **GIF**: `version`, `width`, `height`
+  - **MP4 / MOV**: `brand`, `durationSec`, `width`, `height`, `codecs` (scans both head and tail `moov` box)
+  - **MP3**: `id3Version`, `title`, `artist`, `album`
+  - **PDF**: `version`, `pages`, `title`, `author`, `creator`
+- Reads only 128 KB head/tail slices on Node.js; enforces `--max-mb` (default `32 MB`) pre-check on LiteShell before reading.

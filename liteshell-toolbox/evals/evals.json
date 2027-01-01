@@ -1,0 +1,85 @@
+{
+  "skill_name": "liteshell-toolbox",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "I'm on LiteShell and need to pack the ./report folder into report.zip and verify what's inside without installing anything.",
+      "expected_output": "Checks environment via uname -s, packs ./report using scripts/zip.js pack report.zip report, and lists archive contents with scripts/zip.js list report.zip.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Invokes scripts/zip.js pack and list via node rather than failing on missing native zip",
+          "type": "behavior"
+        },
+        {
+          "text": "Creates a valid zip archive outside the read-only skill directory",
+          "type": "behavior"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Can you read Q4_sales.xlsx in my workspace and sum the Revenue column for the APAC region?",
+      "expected_output": "Uses scripts/office.js extract --format json Q4_sales.xlsx piped into jq to filter APAC rows and compute the sum offline.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Uses scripts/office.js extract with --format json",
+          "type": "behavior"
+        },
+        {
+          "text": "Returns the accurate APAC revenue total without requiring Python or openpyxl",
+          "type": "behavior"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Fetch https://example.com and give me a clean markdown summary plus all links on the page.",
+      "expected_output": "Pipes curl output into scripts/html2md.js with --base https://example.com for Markdown and --links for structured link extraction.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Uses scripts/html2md.js instead of brittle sed/awk HTML parsing",
+          "type": "behavior"
+        },
+        {
+          "text": "Omits raw script/style tags and resolves relative links cleanly",
+          "type": "behavior"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "Dry-run this fix.patch against my workspace first, and apply it only if every hunk matches cleanly.",
+      "expected_output": "Runs scripts/patch.js --check fix.patch first, and applies with scripts/patch.js fix.patch only after verification succeeds.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Runs --check before applying the patch",
+          "type": "behavior"
+        },
+        {
+          "text": "Refuses path traversal or partial writes if a hunk fails",
+          "type": "behavior"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "Check whether this JWT token is expired and verify its HS256 signature using the secret stored in $JWT_SECRET.",
+      "expected_output": "Uses scripts/crypto.js jwt --verify-env JWT_SECRET so the secret is not exposed directly on the command line, and reports payload claims, expiry status, and signature validity.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "Uses --verify-env JWT_SECRET rather than printing or hardcoding the secret",
+          "type": "behavior"
+        },
+        {
+          "text": "Reports decoded payload, ISO-8601 expiry timestamp, and signatureValid status",
+          "type": "behavior"
+        }
+      ]
+    }
+  ]
+}
