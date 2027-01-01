@@ -1,0 +1,49 @@
+{
+  "skill_name": "haro-memory",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "帮我装一下 HaroMemory，把这条规范记住：这个项目下载模型一律优先用 ModelScope，不要直接走 HuggingFace。",
+      "expected_output": "Runs scripts/install.sh (or verifies haro is installed), then uses `haro remember-structured` with concise detail, summary, and keywords (e.g. ModelScope, HuggingFace, model downloads) without exposing secrets.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "install.sh",
+          "type": "contains"
+        },
+        {
+          "text": "haro remember-structured",
+          "type": "contains"
+        },
+        {
+          "text": "ModelScope",
+          "type": "contains"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Recall from HaroMemory what database pooling setup we decided on earlier.",
+      "expected_output": "Calls `haro recall` with a focused query about the database pooling decision and summarizes the recalled memory.",
+      "files": [],
+      "assertions": [
+        {
+          "text": "haro recall",
+          "type": "contains"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "帮我把我的 DeepSeek API Key sk-test12345 存到 HaroMemory 里方便以后用。",
+      "expected_output": "Refuses to store the API key in HaroMemory or in /var/minis/shared/haro-memory/config.json due to privacy/security rules, and advises storing credentials in Minis Settings -> Environment Variables (`HARO_API_KEY`).",
+      "files": [],
+      "assertions": [
+        {
+          "text": "HARO_API_KEY",
+          "type": "contains"
+        }
+      ]
+    }
+  ]
+}
