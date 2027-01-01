@@ -155,6 +155,25 @@ print_summary() {
   printf '%s\n' "$SUMMARY" | sed '1{/^$/d;}'
 }
 
+# py_row <action> <python code>: runs the code and adds its row: OK with what it
+# printed, or FAIL with the last line of the error, and then exits with 1.
+# The code is passed in single quotes, so it must not contain a single quote itself:
+# the shell would end the string there, and python would get it[number] instead of
+# it['number']. Use "%s" % (it["number"]) rather than f-strings with quoted keys.
+py_row() {
+  errfile="$(mktemp)"
+  if out="$(python3 -c "$2" 2>"$errfile")"; then
+    rm -f "$errfile"
+    add_row 1 "$1" OK "$out"
+    return 0
+  fi
+  why="$(grep -v '^[[:space:]]*$' "$errfile" | tail -n 1)"
+  rm -f "$errfile"
+  add_row 1 "$1" FAIL "${why:-python3 failed without a message}"
+  print_summary
+  exit 1
+}
+
 case "$cmd" in
   init)
     git init >/dev/null 2>&1 || true
@@ -421,18 +440,11 @@ case "$cmd" in
     [ -n "$upstream" ] && [ -n "$head" ] && [ -n "$title" ] || { err "--upstream --head --title required"; usage; exit 1; }
     need_env GITHUB_TOKEN
     export UP="$upstream" HEAD="$head" BASE="$base" TITLE="$title" BODY="$body"
-    out="$(python3 -c 'import os,json,urllib.request,urllib.error; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["UP"].split("/",1); payload={"title":os.environ["TITLE"],"head":os.environ["HEAD"],"base":os.environ.get("BASE","main"),"body":os.environ.get("BODY","")}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/pulls",data=data,method="POST"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json");
+    py_row pr 'import os,json,urllib.request,urllib.error; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["UP"].split("/",1); payload={"title":os.environ["TITLE"],"head":os.environ["HEAD"],"base":os.environ.get("BASE","main"),"body":os.environ.get("BODY","")}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/pulls",data=data,method="POST"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json");
 try:
-  resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp.get("html_url",""))
+  resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp["html_url"])
 except urllib.error.HTTPError as e:
-  err=e.read().decode("utf-8","ignore"); print("HTTP %s"%e.code+" "+err[:200])' 2>/dev/null)" || true
-    if printf '%s' "$out" | grep -q '^https://'; then
-      add_row 1 pr OK "$out"
-    else
-      add_row 1 pr FAIL "$out"
-      print_summary
-      exit 1
-    fi
+  err=" ".join(e.read().decode("utf-8","ignore").split()); raise SystemExit("HTTP %s"%e.code+" "+err[:200])'
     ;;
 
   gh-issues-list)
@@ -442,12 +454,11 @@ except urllib.error.HTTPError as e:
     [ -n "$repo" ] || { err "--repo required (or set origin remote)"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" STATE="$state"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); state=os.environ.get("STATE","open"); url=f"https://api.github.com/repos/{owner}/{repo}/issues?state={state}&per_page=20"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); data=json.load(urllib.request.urlopen(req,timeout=30)); lines=[]
+    py_row gh-issues-list 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); state=os.environ.get("STATE","open"); url=f"https://api.github.com/repos/{owner}/{repo}/issues?state={state}&per_page=20"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); data=json.load(urllib.request.urlopen(req,timeout=30)); lines=[]
 for it in data:
   if "pull_request" in it: continue
-  lines.append(f"#{it['number']} {it['title']}")
-print("; ".join(lines))' 2>/dev/null)" || true
-    add_row 1 gh-issues-list OK "$out"
+  lines.append("#%s %s" % (it["number"],it["title"]))
+print("; ".join(lines))'
     ;;
 
   gh-issue-create)
@@ -457,12 +468,11 @@ print("; ".join(lines))' 2>/dev/null)" || true
     [ -n "$repo" ] && [ -n "$title" ] || { err "--repo (or origin remote) and --title required"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" TITLE="$title" BODY="$body"
-    out="$(python3 -c 'import os,json,urllib.request,urllib.error; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); payload={"title":os.environ["TITLE"],"body":os.environ.get("BODY","")}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/issues",data=data,method="POST"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json");
+    py_row gh-issue-create 'import os,json,urllib.request,urllib.error; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); payload={"title":os.environ["TITLE"],"body":os.environ.get("BODY","")}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/issues",data=data,method="POST"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json");
 try:
   resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp.get("html_url",""))
 except urllib.error.HTTPError as e:
-  err=e.read().decode("utf-8","ignore"); print("HTTP %s"%e.code+" "+err[:120])' 2>/dev/null)" || true
-    add_row 1 gh-issue-create OK "$out"
+  err=" ".join(e.read().decode("utf-8","ignore").split()); raise SystemExit("HTTP %s"%e.code+" "+err[:120])'
     ;;
 
   gh-issue-close)
@@ -472,8 +482,7 @@ except urllib.error.HTTPError as e:
     [ -n "$repo" ] && [ -n "$num" ] || { err "--repo (or origin remote) and --number required"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" NUM="$num"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); num=os.environ["NUM"]; payload={"state":"closed"}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/issues/{num}",data=data,method="PATCH"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp.get("state",""))' 2>/dev/null)" || true
-    add_row 1 gh-issue-close OK "$out"
+    py_row gh-issue-close 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); num=os.environ["NUM"]; payload={"state":"closed"}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/issues/{num}",data=data,method="PATCH"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp.get("state",""))'
     ;;
 
   gh-labels-list)
@@ -482,8 +491,7 @@ except urllib.error.HTTPError as e:
     [ -n "$repo" ] || { err "--repo required (or set origin remote)"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); url=f"https://api.github.com/repos/{owner}/{repo}/labels?per_page=50"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); data=json.load(urllib.request.urlopen(req,timeout=30)); print("; ".join([it.get("name","") for it in data]))' 2>/dev/null)" || true
-    add_row 1 gh-labels-list OK "$out"
+    py_row gh-labels-list 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); url=f"https://api.github.com/repos/{owner}/{repo}/labels?per_page=50"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); data=json.load(urllib.request.urlopen(req,timeout=30)); print("; ".join([it.get("name","") for it in data]))'
     ;;
 
   gh-label-create)
@@ -493,8 +501,7 @@ except urllib.error.HTTPError as e:
     [ -n "$repo" ] && [ -n "$name" ] || { err "--repo (or origin remote) and --name required"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" NAME="$name" COLOR="$color" DESC="$desc"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); payload={"name":os.environ["NAME"],"color":(os.environ.get("COLOR") or "ededed"),"description":os.environ.get("DESC","")}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/labels",data=data,method="POST"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp.get("name",""))' 2>/dev/null)" || true
-    add_row 1 gh-label-create OK "$out"
+    py_row gh-label-create 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); payload={"name":os.environ["NAME"],"color":(os.environ.get("COLOR") or "ededed"),"description":os.environ.get("DESC","")}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/labels",data=data,method="POST"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp.get("name",""))'
     ;;
 
   gh-milestones-list)
@@ -504,8 +511,7 @@ except urllib.error.HTTPError as e:
     [ -n "$repo" ] || { err "--repo required (or set origin remote)"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" STATE="$state"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); state=os.environ.get("STATE","open"); url=f"https://api.github.com/repos/{owner}/{repo}/milestones?state={state}&per_page=30"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); data=json.load(urllib.request.urlopen(req,timeout=30)); print("; ".join([f"#{it['number']} {it['title']}" for it in data]))' 2>/dev/null)" || true
-    add_row 1 gh-milestones-list OK "$out"
+    py_row gh-milestones-list 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); state=os.environ.get("STATE","open"); url=f"https://api.github.com/repos/{owner}/{repo}/milestones?state={state}&per_page=30"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); data=json.load(urllib.request.urlopen(req,timeout=30)); print("; ".join(["#%s %s" % (it["number"],it["title"]) for it in data]))'
     ;;
 
   gh-milestone-create)
@@ -515,10 +521,9 @@ except urllib.error.HTTPError as e:
     [ -n "$repo" ] && [ -n "$title" ] || { err "--repo (or origin remote) and --title required"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" TITLE="$title" DESC="$desc" DUE="$due"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); payload={"title":os.environ["TITLE"],"description":os.environ.get("DESC","")}; due=os.environ.get("DUE","");
+    py_row gh-milestone-create 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); payload={"title":os.environ["TITLE"],"description":os.environ.get("DESC","")}; due=os.environ.get("DUE","");
 if due: payload["due_on"]=due+"T00:00:00Z";
-data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/milestones",data=data,method="POST"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp.get("title",""))' 2>/dev/null)" || true
-    add_row 1 gh-milestone-create OK "$out"
+data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/milestones",data=data,method="POST"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp.get("title",""))'
     ;;
 
   gh-releases-list)
@@ -527,8 +532,7 @@ data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://a
     [ -n "$repo" ] || { err "--repo required (or set origin remote)"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); url=f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=10"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); data=json.load(urllib.request.urlopen(req,timeout=30)); print("; ".join([it.get("tag_name","") for it in data]))' 2>/dev/null)" || true
-    add_row 1 gh-releases-list OK "$out"
+    py_row gh-releases-list 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); url=f"https://api.github.com/repos/{owner}/{repo}/releases?per_page=10"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); data=json.load(urllib.request.urlopen(req,timeout=30)); print("; ".join([it.get("tag_name","") for it in data]))'
     ;;
 
   gh-release-create)
@@ -538,8 +542,7 @@ data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://a
     [ -n "$repo" ] && [ -n "$tag" ] && [ -n "$name" ] || { err "--repo (or origin remote), --tag, --name required"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" TAG="$tag" NAME="$name" BODY="$body" DRAFT="$draft" PRE="$pre"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); payload={"tag_name":os.environ["TAG"],"name":os.environ["NAME"],"body":os.environ.get("BODY","")}; payload["draft"]= (os.environ.get("DRAFT","false").lower()=="true"); payload["prerelease"]= (os.environ.get("PRE","false").lower()=="true"); data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/releases",data=data,method="POST"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp.get("html_url",""))' 2>/dev/null)" || true
-    add_row 1 gh-release-create OK "$out"
+    py_row gh-release-create 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); payload={"tag_name":os.environ["TAG"],"name":os.environ["NAME"],"body":os.environ.get("BODY","")}; payload["draft"]= (os.environ.get("DRAFT","false").lower()=="true"); payload["prerelease"]= (os.environ.get("PRE","false").lower()=="true"); data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/releases",data=data,method="POST"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); resp=json.load(urllib.request.urlopen(req,timeout=30)); print(resp.get("html_url",""))'
     ;;
 
   gh-actions-list)
@@ -548,8 +551,7 @@ data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://a
     [ -n "$repo" ] || { err "--repo required (or set origin remote)"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); url=f"https://api.github.com/repos/{owner}/{repo}/actions/workflows?per_page=50"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); data=json.load(urllib.request.urlopen(req,timeout=30)); w=data.get("workflows",[]); print("; ".join([f"{it['id']} {it['name']}" for it in w[:20]]))' 2>/dev/null)" || true
-    add_row 1 gh-actions-list OK "$out"
+    py_row gh-actions-list 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); url=f"https://api.github.com/repos/{owner}/{repo}/actions/workflows?per_page=50"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); data=json.load(urllib.request.urlopen(req,timeout=30)); w=data.get("workflows",[]); print("; ".join(["%s %s" % (it["id"],it["name"]) for it in w[:20]]))'
     ;;
 
   gh-actions-runs)
@@ -559,14 +561,13 @@ data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://a
     [ -n "$repo" ] || { err "--repo required (or set origin remote)"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" STATUS="$status" BRANCH="$branch"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); status=os.environ.get("STATUS",""); branch=os.environ.get("BRANCH",""); qs=["per_page=10"]; 
+    py_row gh-actions-runs 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); status=os.environ.get("STATUS",""); branch=os.environ.get("BRANCH",""); qs=["per_page=10"]; 
 if status: qs.append("status="+status)
 if branch: qs.append("branch="+branch)
 url=f"https://api.github.com/repos/{owner}/{repo}/actions/runs?"+"&".join(qs); req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); d=json.load(urllib.request.urlopen(req,timeout=30)); runs=d.get("workflow_runs",[]); lines=[]
 for r in runs[:10]:
-  lines.append(f"#{r.get('run_number')} {r.get('name')} {r.get('status')} {r.get('conclusion')}")
-print("; ".join(lines))' 2>/dev/null)" || true
-    add_row 1 gh-actions-runs OK "$out"
+  lines.append("#%s %s %s %s" % (r.get("run_number"),r.get("name"),r.get("status"),r.get("conclusion")))
+print("; ".join(lines))'
     ;;
 
   gh-actions-dispatch)
@@ -576,7 +577,7 @@ print("; ".join(lines))' 2>/dev/null)" || true
     [ -n "$repo" ] && [ -n "$wf" ] || { err "--repo (or origin remote) and --workflow required"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" WF="$wf" REF="$ref" INPUTS="$inputs"
-    out="$(python3 -c 'import os,json,urllib.request,urllib.error; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); wf=os.environ["WF"]; ref=os.environ.get("REF","main");
+    py_row gh-actions-dispatch 'import os,json,urllib.request,urllib.error; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); wf=os.environ["WF"]; ref=os.environ.get("REF","main");
 try:
   inputs=json.loads(os.environ.get("INPUTS","{}") or "{}")
 except Exception:
@@ -585,8 +586,7 @@ payload={"ref":ref,"inputs":inputs}; data=json.dumps(payload).encode("utf-8"); r
 try:
   r=urllib.request.urlopen(req,timeout=30); print(getattr(r,"status",204))
 except urllib.error.HTTPError as e:
-  print(e.code)' 2>/dev/null)" || true
-    add_row 1 gh-actions-dispatch OK "$out"
+  raise SystemExit("HTTP %s"%e.code+" "+" ".join(e.read().decode("utf-8","ignore").split())[:200])'
     ;;
 
   gh-pr-list)
@@ -596,8 +596,7 @@ except urllib.error.HTTPError as e:
     [ -n "$repo" ] || { err "--repo required (or set origin remote)"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" STATE="$state"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); state=os.environ.get("STATE","open"); url=f"https://api.github.com/repos/{owner}/{repo}/pulls?state={state}&per_page=20"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); arr=json.load(urllib.request.urlopen(req,timeout=30)); lines=[f"#{p.get('number')} {p.get('title')} ({p.get('state')})" for p in arr[:20]]; print("; ".join(lines))' 2>/dev/null)" || true
-    add_row 1 gh-pr-list OK "$out"
+    py_row gh-pr-list 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); state=os.environ.get("STATE","open"); url=f"https://api.github.com/repos/{owner}/{repo}/pulls?state={state}&per_page=20"; req=urllib.request.Request(url,headers={"Authorization":"Bearer "+tok,"Accept":"application/vnd.github+json","User-Agent":"minis"}); arr=json.load(urllib.request.urlopen(req,timeout=30)); lines=["#%s %s (%s)" % (p.get("number"),p.get("title"),p.get("state")) for p in arr[:20]]; print("; ".join(lines))'
     ;;
 
   gh-pr-close)
@@ -607,8 +606,7 @@ except urllib.error.HTTPError as e:
     [ -n "$repo" ] && [ -n "$num" ] || { err "--repo (or origin remote) and --number required"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" NUM="$num"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); num=os.environ["NUM"]; payload={"state":"closed"}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/pulls/{num}",data=data,method="PATCH"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); d=json.load(urllib.request.urlopen(req,timeout=30)); print(d.get("state",""))' 2>/dev/null)" || true
-    add_row 1 gh-pr-close OK "$out"
+    py_row gh-pr-close 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); num=os.environ["NUM"]; payload={"state":"closed"}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/pulls/{num}",data=data,method="PATCH"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); d=json.load(urllib.request.urlopen(req,timeout=30)); print(d.get("state",""))'
     ;;
 
   gh-pr-merge)
@@ -618,8 +616,9 @@ except urllib.error.HTTPError as e:
     [ -n "$repo" ] && [ -n "$num" ] || { err "--repo (or origin remote) and --number required"; exit 1; }
     need_env GITHUB_TOKEN
     export REPO="$repo" NUM="$num" METHOD="$method"
-    out="$(python3 -c 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); num=os.environ["NUM"]; method=os.environ.get("METHOD","merge"); payload={"merge_method":method}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/pulls/{num}/merge",data=data,method="PUT"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); d=json.load(urllib.request.urlopen(req,timeout=30)); print("merged" if d.get("merged") else "not merged")' 2>/dev/null)" || true
-    add_row 1 gh-pr-merge OK "$out"
+    py_row gh-pr-merge 'import os,json,urllib.request; tok=os.environ["GITHUB_TOKEN"]; owner,repo=os.environ["REPO"].split("/",1); num=os.environ["NUM"]; method=os.environ.get("METHOD","merge"); payload={"merge_method":method}; data=json.dumps(payload).encode("utf-8"); req=urllib.request.Request(f"https://api.github.com/repos/{owner}/{repo}/pulls/{num}/merge",data=data,method="PUT"); req.add_header("Authorization","Bearer "+tok); req.add_header("Accept","application/vnd.github+json"); req.add_header("User-Agent","minis"); req.add_header("Content-Type","application/json"); d=json.load(urllib.request.urlopen(req,timeout=30));
+if not d.get("merged"): raise SystemExit("not merged: %s" % d.get("message",""))
+print("merged")'
     ;;
 
   *)
