@@ -1,0 +1,82 @@
+---
+name: liteshell-toolbox
+description: >
+  Zero-dependency pure-JavaScript CLI toolkit for Minis LiteShell (and minimal
+  environments lacking Python or native archiving/document utilities). Provides
+  zip, tar/gzip, Office and EPUB text extraction (docx, xlsx, pptx, epub),
+  CSV/TSV/YAML/TOML/INI/ENV conversion, HTML-to-Markdown cleanup, unified diff
+  patching, offline hash/HMAC/JWT/hex inspection, lightweight GitHub archive
+  fetching, and media/PDF header metadata sniffing via `node`. Use this skill
+  whenever the active computer is LiteShell (`uname -s` is `LiteShell`) and the
+  user asks to zip/unzip, tar/untar/gzip, read Word/Excel/PowerPoint/EPUB files,
+  convert CSV/YAML/TOML/INI, clean fetched web pages, apply `.patch`/`.diff`
+  files, inspect JWTs/HMACs/hashes/hex, fetch a GitHub repo without git, or check
+  image/video/MP3/PDF metadata — or on any computer when native tools like `zip`,
+  `unzip`, `tar`, `patch`, `pandoc`, or `python3` are missing.
+compatibility: Minis LiteShell (with Allow JavaScript Execution enabled) or Node.js 18+
+---
+
+# LiteShell Toolbox
+
+A collection of 9 self-contained, zero-dependency JavaScript CLI scripts in `scripts/`. Every script runs identically under **LiteShell's built-in `node` / `js` runner** and **standard Node.js 18+**.
+
+## Step 0: Environment Check & Routing
+
+Run `uname -s` first to decide whether to use these scripts or native system binaries:
+
+1. **When `uname -s` returns `LiteShell`**:
+   - Invoke scripts with `node <skill-dir>/scripts/<tool>.js ...` (where `<skill-dir>` is the directory containing this `SKILL.md`, typically mounted read-only under `/var/minis/skills/liteshell-toolbox`).
+   - **Never write output files or temp files inside `<skill-dir>`** because Minis mounts skill directories read-only. Write outputs to `/var/minis/workspace` (persistent) or `/tmp` (in-memory).
+   - **If `node` exits with code `126`**:
+     - `Allow JavaScript Execution` disabled → stop and ask the user to enable **Allow JavaScript Execution** in LiteShell settings.
+     - `sshReadOnly` enabled → explain that Read-Only Remote Mode disables `js`/`node` execution.
+   - **When working on `/remote/*` files in LiteShell SSH**: prefer running native `zip`/`tar`/`patch` directly on the remote host via `ssh` so large directory trees do not transfer file-by-file over SSH. Use `scripts/*.js` for local `/var/minis/*` and `/tmp/*` files.
+2. **When `uname -s` returns `Linux` or `Darwin` (non-LiteShell)**:
+   - Prefer native `zip`, `unzip`, `tar`, `gzip`, `patch`, or `python3` when already installed.
+   - Fall back to `node <skill-dir>/scripts/<tool>.js` whenever the required native tool is missing (for example, offline `.docx`/`.xlsx`/`.pptx`/`.epub` extraction without `pandoc`/`openpyxl`, or HTML-to-Markdown cleanup).
+
+## Tool Routing Table
+
+| Task | Script | Quick Command |
+|---|---|---|
+| Pack / list / unpack `.zip` | `scripts/zip.js` | `node <skill-dir>/scripts/zip.js pack out.zip dir/` / `unpack out.zip ./dest` |
+| Pack / list / unpack `.tar`, `.tar.gz`, `.tgz`, `.gz` | `scripts/tar.js` | `node <skill-dir>/scripts/tar.js unpack pkg.tar.gz ./dest` |
+| Extract text / tables from `.docx`, `.xlsx`, `.pptx`, `.epub` | `scripts/office.js` | `node <skill-dir>/scripts/office.js extract report.docx` |
+| Convert CSV / TSV / YAML / TOML / INI / `.env` ↔ JSON / MD | `scripts/convert.js` | `node <skill-dir>/scripts/convert.js --from csv --to json data.csv` |
+| Clean HTML to Markdown or extract meta / links / tables | `scripts/html2md.js` | `curl -sL URL \| node <skill-dir>/scripts/html2md.js --base URL` |
+| Check, apply, or reverse Unified Diff patches | `scripts/patch.js` | `node <skill-dir>/scripts/patch.js --check fix.patch` |
+| Hash (MD5/SHA-1/256/512), HMAC, offline JWT, URL/B64URL, hex | `scripts/crypto.js` | `node <skill-dir>/scripts/crypto.js jwt "$TOKEN"` |
+| Read-only GitHub repo or subdirectory fetch (no `git` needed) | `scripts/gh-get.js` | `node <skill-dir>/scripts/gh-get.js --subdir docs owner/repo ./docs` |
+| Inspect PNG, JPEG/EXIF, WebP, GIF, MP4/MOV, MP3/ID3, PDF headers | `scripts/media-meta.js` | `node <skill-dir>/scripts/media-meta.js photo.jpg` |
+
+For full flag reference, formats, and edge-case limits, read [references/tools-reference.md](references/tools-reference.md) on demand.
+
+## Core Workflows
+
+### Combining Toolbox Scripts with LiteShell Built-ins
+
+- **Analyze spreadsheets or CSVs with `jq`**:
+  ```sh
+  node <skill-dir>/scripts/office.js extract --sheet 1 --format json sales.xlsx | jq '.[] | select(.Region == "US")'
+  node <skill-dir>/scripts/convert.js --from csv --to json data.csv | jq 'length'
+  ```
+- **Fetch a webpage and read clean Markdown (saves LLM tokens)**:
+  ```sh
+  curl -sL https://example.com | node <skill-dir>/scripts/html2md.js --base https://example.com
+  ```
+- **Safely inspect before extracting untrusted archives**:
+  ```sh
+  node <skill-dir>/scripts/zip.js list incoming.zip
+  node <skill-dir>/scripts/zip.js unpack --max-mb 16 incoming.zip ./sandbox_out
+  ```
+- **Dry-run a diff before modifying workspace files**:
+  ```sh
+  node <skill-dir>/scripts/patch.js --check changes.diff && node <skill-dir>/scripts/patch.js changes.diff
+  ```
+
+## Safety Boundaries & Operational Rules
+
+- **Fail-closed archive & patch extraction**: `zip.js`, `tar.js`, `gh-get.js`, and `patch.js` pre-validate all paths before writing anything—rejecting `..`, absolute paths, drive letters, NUL bytes, symlinks, hardlinks, special device entries, encrypted archives, and ZIP64.
+- **No-clobber default**: `zip.js unpack`, `tar.js unpack`, `tar.js gunzip`, and `gh-get.js` refuse to overwrite existing files unless `-f` / `--force` is explicitly passed.
+- **Memory & bomb caps**: Archive extraction defaults to `--max-mb 32` (enforceable mid-stream even against lying headers) and `10,000` entries; `office.js` defaults to `16 MB` and disables XML DTD/entity expansion.
+- **Secret handling**: Never pass secrets directly on the command line when an environment variable option exists (`crypto.js hmac --key-env`, `crypto.js jwt --verify-env`, `GITHUB_TOKEN` for `gh-get.js`). On LiteShell JSCore where CSPRNG is absent, `crypto.js uuid`/`rand` fails closed rather than falling back to insecure `Math.random()`.
