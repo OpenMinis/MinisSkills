@@ -1054,8 +1054,12 @@ async function cmdGzip(rt, rest) {
   const raw = await rt.readFile(rest[0]);
   const gz = await gzipCompress(raw, rt.sleep, Math.floor(Date.now() / 1000));
   await rt.writeFile(rest[1], gz);
-  const ratio = raw.length ? ((1 - gz.length / raw.length) * 100).toFixed(1) : '0.0';
-  console.log(`Compressed ${rest[0]} -> ${rest[1]} (${gz.length} bytes, saved ${ratio}%)`);
+  const delta = !raw.length
+    ? 'saved 0.0%'
+    : gz.length <= raw.length
+      ? `saved ${((1 - gz.length / raw.length) * 100).toFixed(1)}%`
+      : `grew +${(((gz.length / raw.length) - 1) * 100).toFixed(1)}%`;
+  console.log(`Compressed ${rest[0]} -> ${rest[1]} (${gz.length} bytes, ${delta})`);
 }
 
 async function cmdGunzip(rt, rest) {

@@ -306,14 +306,16 @@ function safeUrl(raw, base) {
   return s;
 }
 
-function parseHtml(src) {
+async function parseHtml(src, sleepFn) {
   const root = { tag: '#root', attrs: Object.create(null), children: [] };
   const stack = [root];
   const jsonLd = [];
-  let i = 0;
+  let i = 0, ticks = 0;
   const n = src.length;
 
   while (i < n) {
+    if (sleepFn && (++ticks & 4095) === 0) await sleepFn(0);
+    const prevI = i;
     const lt = src.indexOf('<', i);
     if (lt < 0) {
       stack[stack.length - 1].children.push({ text: decodeHtml(src.slice(i)) });
@@ -352,10 +354,12 @@ function parseHtml(src) {
     const attrs = Object.create(null);
     let selfClose = false;
     while (p < n) {
+      const prevP = p;
       while (p < n && /\s/.test(src[p])) p++;
       if (p >= n) break;
       if (src[p] === '>') { p++; break; }
       if (src[p] === '/' && src[p + 1] === '>') { selfClose = true; p += 2; break; }
+      if (src[p] === '/') { p++; continue; }
       const kStart = p;
       while (p < n && !/[\s=/>]/.test(src[p])) p++;
       const k = src.slice(kStart, p).toLowerCase();
@@ -372,13 +376,14 @@ function parseHtml(src) {
           else { v = src.slice(p, vEnd); p = vEnd + 1; }
         } else {
           const vStart = p;
-          while (p < n && !/[\s/>]/.test(src[p])) p++;
+          while (p < n && !/[\s>]/.test(src[p])) p++;
           v = src.slice(vStart, p);
         }
       }
       if (k && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') attrs[k] = decodeHtml(v);
+      if (p <= prevP) p++;
     }
-    i = p;
+    i = p > prevI ? p : prevI + 1;
     if (!tag) continue;
 
     // Fast-skip raw content tags (<script>, <style>, <svg>, etc.)
@@ -546,7 +551,7 @@ async function main(rt) {
     html = rt.td.decode(b);
   }
 
-  const { root, jsonLd } = parseHtml(html);
+  const { root, jsonLd } = await parseHtml(html, rt.sleep);
 
   if (mode === 'meta') {
     const titleNode = collectByTag(root, 'title')[0];

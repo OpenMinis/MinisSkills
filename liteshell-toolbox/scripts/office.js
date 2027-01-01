@@ -882,6 +882,7 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
   const n = src.length;
 
   while (i < n) {
+    const prevI = i;
     const lt = src.indexOf('<', i);
     if (lt < 0) {
       const tail = decodeXmlEntities(src.slice(i));
@@ -910,7 +911,6 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
       continue;
     }
     if (src.startsWith('<!', lt)) {
-      // Skip DOCTYPE / declarations safely without expanding any entities
       let p = lt + 2, depth = 1;
       while (p < n && depth > 0) {
         const ch = src[p++];
@@ -921,7 +921,6 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
       continue;
     }
 
-    // Parse opening or closing tag
     let p = lt + 1;
     const isClose = src[p] === '/';
     if (isClose) p++;
@@ -945,10 +944,12 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
     const attrs = Object.create(null);
     let selfClose = false;
     while (p < n) {
+      const prevP = p;
       while (p < n && /\s/.test(src[p])) p++;
       if (p >= n) break;
       if (src[p] === '>') { p++; break; }
       if (src[p] === '/' && src[p + 1] === '>') { selfClose = true; p += 2; break; }
+      if (src[p] === '/') { p++; continue; }
       const kStart = p;
       while (p < n && !/[\s=/>]/.test(src[p])) p++;
       const k = src.slice(kStart, p);
@@ -966,7 +967,7 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
           else { v = src.slice(vStart, vEnd); p = vEnd + 1; }
         } else {
           const vStart = p;
-          while (p < n && !/[\s/>]/.test(src[p])) p++;
+          while (p < n && !/[\s>]/.test(src[p])) p++;
           v = src.slice(vStart, p);
         }
       }
@@ -976,8 +977,9 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
         const lk = localTagName(k);
         if (lk !== k && !(lk in attrs)) attrs[lk] = dec;
       }
+      if (p <= prevP) p++;
     }
-    i = p;
+    i = p > prevI ? p : prevI + 1;
 
     if (!rawName) continue;
     if (++nodeCount > maxNodes) throw new Error(`XML exceeds ${maxNodes} node safety limit`);
@@ -1162,21 +1164,42 @@ function extractDocxParagraphBlock(pNode) {
   return txt;
 }
 
-function extractDocxCellParagraphs(tcNode) {
-  const ps = [];
+const DOCX_TRANSPARENT = new Set(['sdt', 'sdtContent', 'customXml', 'smartTag', 'ins']);
+
+function collectDocxDirect(container, targetLocal, out = []) {
+  for (const ch of container.children || []) {
+    if (!ch.tag) continue;
+    if (ch.local === targetLocal) {
+      out.push(ch);
+    } else if (DOCX_TRANSPARENT.has(ch.local)) {
+      collectDocxDirect(ch, targetLocal, out);
+    }
+  }
+  return out;
+}
+
+function extractDocxCellContent(tcNode) {
+  const parts = [];
   const walk = (n) => {
     for (const ch of n.children || []) {
       if (!ch.tag) continue;
       if (ch.local === 'p') {
         const t = extractDocxParagraphText(ch).trim();
-        if (t) ps.push(t);
-      } else if (ch.local === 'sdt' || ch.local === 'sdtContent' || ch.local === 'customXml' || ch.local === 'ins') {
+        if (t) parts.push(t);
+      } else if (ch.local === 'tbl') {
+        const nestedRows = [];
+        for (const tr of collectDocxDirect(ch, 'tr')) {
+          const cells = collectDocxDirect(tr, 'tc').map(extractDocxCellContent).filter(Boolean);
+          if (cells.length) nestedRows.push(cells.join(' / '));
+        }
+        if (nestedRows.length) parts.push(nestedRows.join('; '));
+      } else if (DOCX_TRANSPARENT.has(ch.local)) {
         walk(ch);
       }
     }
   };
   walk(tcNode);
-  return ps;
+  return parts.join(' ');
 }
 
 function walkDocxBlocks(container, blocks) {
@@ -1187,15 +1210,12 @@ function walkDocxBlocks(container, blocks) {
       if (blk) blocks.push(blk);
     } else if (ch.local === 'tbl') {
       const rows = [];
-      for (const tr of xmlFindAll(ch, 'tr')) {
-        const row = [];
-        for (const tc of (tr.children || []).filter((c) => c.local === 'tc')) {
-          row.push(extractDocxCellParagraphs(tc).join(' '));
-        }
-        if (row.length) rows.push(row);
+      for (const tr of collectDocxDirect(ch, 'tr')) {
+        const tcs = collectDocxDirect(tr, 'tc');
+        if (tcs.length) rows.push(tcs.map(extractDocxCellContent));
       }
       if (rows.length) blocks.push(formatMdTable(rows));
-    } else if (ch.local === 'sdt' || ch.local === 'sdtContent' || ch.local === 'customXml' || ch.local === 'smartTag' || ch.local === 'ins') {
+    } else if (DOCX_TRANSPARENT.has(ch.local)) {
       walkDocxBlocks(ch, blocks);
     }
   }
@@ -1250,6 +1270,14 @@ function isDateFormatCode(code) {
 }
 
 function excelSerialToIso(serial, date1904) {
+  // Pure time value (0 <= serial < 1), e.g., 0.5 -> "12:00:00"
+  if (serial >= 0 && serial < 1) {
+    const totalSec = Math.round(serial * 86400);
+    const hh = String(Math.floor(totalSec / 3600) % 24).padStart(2, '0');
+    const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+    const ss = String(totalSec % 60).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  }
   const whole = Math.floor(serial);
   const frac = serial - whole;
   const ms = date1904
@@ -1258,7 +1286,8 @@ function excelSerialToIso(serial, date1904) {
   const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return serial;
   const iso = d.toISOString();
-  return Math.abs(frac) < 1e-9 ? iso.slice(0, 10) : iso.slice(0, 19) + 'Z';
+  // Excel dates are timezone-less wall-clock values — omit trailing 'Z' so they are not misread as UTC
+  return Math.abs(frac) < 1e-9 ? iso.slice(0, 10) : iso.slice(0, 19);
 }
 
 async function loadXlsxDateStyles(zr) {
@@ -1353,12 +1382,19 @@ async function extractXlsx(zr, sheetSel, format) {
         } else if (t === 'str' || t === 'e') {
           val = xmlText(xmlFindFirst(c, 'v'));
         } else {
-          // Numeric (or date-formatted numeric) cell
+          // Numeric (or date/time-formatted numeric) cell
           const rawV = xmlText(xmlFindFirst(c, 'v')).trim();
           if (rawV !== '') {
             const num = Number(rawV);
             if (Number.isFinite(num)) {
-              val = (dateStyles.has(sIdx) && num >= 1) ? excelSerialToIso(num, date1904) : num;
+              if (dateStyles.has(sIdx) && num >= 0) {
+                val = excelSerialToIso(num, date1904);
+              } else if (/^[+-]?\d+$/.test(rawV) && !Number.isSafeInteger(num)) {
+                // Preserve integers exceeding IEEE-754 MAX_SAFE_INTEGER as exact strings
+                val = rawV;
+              } else {
+                val = num;
+              }
             } else {
               val = rawV;
             }

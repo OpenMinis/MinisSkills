@@ -2,7 +2,7 @@
 
 All scripts are self-contained and run identically via `node <skill-dir>/scripts/<tool>.js` on Minis LiteShell (`allowJs` enabled; note that `js`/`node` runs with full provider privileges, not sandboxed) and Node.js 18+.
 
-> **Help flag note**: On LiteShell, pass `-h` (or `node -- <script> --help`) to print script usage, because LiteShell's built-in `node` intercepts bare `--help`.
+> **Help flag note**: Pass `-h` for universal compatibility across all LiteShell versions. LiteShell `v1.3.5+` also forwards `node <script> --help` to the script (older versions intercept bare `--help`).
 
 ---
 
@@ -46,9 +46,10 @@ node scripts/office.js info [--max-mb N] <file.docx|xlsx|pptx|epub>
 node scripts/office.js extract [--sheet NAME|INDEX] [--format md|csv|json] [--max-mb N] <file>
 ```
 
-- **`.docx`**: extracts headings (`Heading1..6`), paragraphs, list items, and Markdown pipe tables—including content wrapped inside `<w:sdt>` content controls—while skipping deleted tracked revisions (`<w:del>`).
+- **`.docx`**: extracts headings (`Heading1..6`), paragraphs, list items, and Markdown pipe tables—including block-level and cell-level `<w:sdt>` content controls and inline rendering of nested `<w:tbl>` tables inside cells—while skipping deleted tracked revisions (`<w:del>`).
 - **`.xlsx`**: lists sheets with `info`; extracts a single sheet (`--sheet Sales` or `--sheet 1`, 1-based) or all sheets as `md`, `csv`, or `json`.
-  - In `json` mode, numeric cells emit native JSON `number` values, booleans emit `boolean`, date-formatted cells (via `xl/styles.xml` and `date1904`) emit ISO-8601 strings (`YYYY-MM-DD` / `YYYY-MM-DDTHH:MM:SSZ`), and duplicate header names are deduplicated (`Amount`, `Amount_2`, ...) so no columns are lost.
+  - In `json` mode, numeric cells emit native JSON `number` values (integers exceeding `Number.MAX_SAFE_INTEGER` are preserved as exact strings to prevent precision loss), booleans emit `boolean`, date/time-formatted cells (via `xl/styles.xml` and `date1904`) emit timezone-less ISO-8601 wall-clock strings (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, or `HH:MM:SS` for pure time serials `0 <= serial < 1`), and duplicate header names are deduplicated (`Amount`, `Amount_2`, ...) so no columns are lost.
+  - Merged cells: in OOXML only the top-left cell of a merged range stores a value; secondary cells in the merge emit empty values (`""`).
 - **`.pptx`**: extracts slides in numerical order plus speaker notes (`notesSlideN.xml`).
 - **`.epub`**: parses `META-INF/container.xml` → OPF manifest/spine → extracts chapters in reading order.
 - Security: default `--max-mb 16` (max `64`), rejects ZIP traversal in internal rels/OPF paths, ignores XML DTD/entity definitions (no XXE / Billion Laughs).
@@ -66,7 +67,7 @@ node scripts/convert.js --from <csv|tsv|yaml|toml|ini|env|json> --to <json|csv|t
 - **CSV / TSV**: full RFC 4180 quoted field, embedded newline, and escaped quote (`""`) support; duplicate headers are deduplicated (`col`, `col_2`, ...).
 - **YAML**: strict practical config subset (mappings, nested objects, sequences, flow `[...]`/`{...}`, block scalars `|`/`>`, quoted scalars, comments). Fails loudly on multi-document streams (`---`), multi-line plain scalars, duplicate keys, anchors/aliases (`&`/`*`), merge keys (`<<`), custom tags (`!tag`), or trailing unparsed content.
 - **TOML**: tables `[a.b]`, array of tables `[[items]]`, inline tables, multiline arrays, and `"""`/`'''` multiline strings. Fails loudly on duplicate keys or duplicate table definitions.
-- **INI / ENV**: fails loudly on malformed lines missing `=`.
+- **INI / ENV**: fails loudly on malformed lines missing `=` and on duplicate keys within the same section or file.
 
 ---
 
@@ -111,6 +112,7 @@ node scripts/crypto.js uuid
 node scripts/crypto.js rand <1..1024>
 ```
 
+- `hash` and `hmac` yield cooperatively every 256 KB so multi-MB files do not trip JSCore's watchdog.
 - `jwt` decodes header/payload offline, formats `iat`/`nbf`/`exp` as ISO-8601 UTC, reports `expired: true|false`, and when verifying supports `HS256`/`HS512` with constant-time comparison (explicitly rejects `alg: none` and asymmetric algs).
 - `uuid` and `rand` require a real CSPRNG (`node:crypto` or `crypto.getRandomValues`) and fail closed on LiteShell JSCore where no CSPRNG is exposed.
 

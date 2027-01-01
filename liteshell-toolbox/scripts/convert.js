@@ -918,7 +918,7 @@ function parseIni(text) {
     const k = safeKey(line.slice(0, eq).trim());
     const vRaw = stripComment(line.slice(eq + 1).trim());
     const q = parseQuoted(vRaw);
-    sec[k] = q !== null ? q : vRaw;
+    setUnique(sec, k, q !== null ? q : vRaw, `INI line ${i + 1}`);
   }
   return root;
 }
@@ -935,7 +935,7 @@ function parseEnv(text) {
     const k = safeKey(line.slice(0, eq).trim());
     const vRaw = stripComment(line.slice(eq + 1).trim());
     const q = parseQuoted(vRaw);
-    obj[k] = q !== null ? q : vRaw;
+    setUnique(obj, k, q !== null ? q : vRaw, `ENV line ${i + 1}`);
   }
   return obj;
 }

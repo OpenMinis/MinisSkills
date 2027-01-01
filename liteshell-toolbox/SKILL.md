@@ -25,13 +25,13 @@ A collection of 9 self-contained, zero-dependency JavaScript CLI scripts in `scr
 Run `uname -s` first to decide whether to use these scripts or native system binaries:
 
 1. **When `uname -s` returns `LiteShell`**:
-   - Invoke scripts with `node <skill-dir>/scripts/<tool>.js ...` (where `<skill-dir>` is the directory containing this `SKILL.md`, typically mounted read-only under `/var/minis/skills/liteshell-toolbox`).
-   - **Check script help with `-h`** (or `node -- <skill-dir>/scripts/<tool>.js --help`), because LiteShell's built-in `node` intercepts bare `--help` before passing arguments to the script.
-   - **Never write output files or temp files inside `<skill-dir>`** because Minis mounts skill directories read-only. Write outputs to `/var/minis/workspace` (persistent) or `/tmp` (in-memory).
+   - Invoke scripts with `node <skill-dir>/scripts/<tool>.js ...` (where `<skill-dir>` is the directory containing this `SKILL.md`, e.g., `/var/minis/skills/liteshell-toolbox`).
+   - **Check script help with `-h`** (works on all LiteShell versions; LiteShell `v1.3.5+` also forwards `node <script> --help` to the script, whereas earlier versions intercept bare `--help`).
+   - **Treat `<skill-dir>` as read-only and never write output or temp files inside it** (Minis may mount skill directories read-only or writable depending on the environment). Write outputs to `/var/minis/workspace` (persistent) or `/tmp` (in-memory).
    - **If `node` exits with code `126`**:
      - `Allow JavaScript Execution` disabled → stop and inform the user that running these scripts requires enabling **Allow JavaScript Execution** in LiteShell settings, and clearly note that **enabled JS scripts run with full provider privileges (not sandboxed)**—so they should only enable it when they trust the scripts being executed.
      - `sshReadOnly` enabled → explain that Read-Only Remote Mode disables `js`/`node` execution.
-   - **When working on `/remote/*` files in LiteShell SSH**: prefer running native `zip`/`tar`/`patch` directly on the remote host via `ssh` so large directory trees do not transfer file-by-file over SSH. Use `scripts/*.js` for local `/var/minis/*` and `/tmp/*` files.
+   - **Performance & concurrency on LiteShell JSCore**: pure-JS compression and hashing on multi-MB local files take noticeable CPU time; run heavy scripts sequentially (avoid launching multiple CPU-heavy `node` commands concurrently) and prefer SSH pushdown (`ssh` with native remote `zip`/`tar`/`patch`) when operating on `/remote/*` files.
 2. **When `uname -s` returns `Linux` or `Darwin` (non-LiteShell)**:
    - Prefer native `zip`, `unzip`, `tar`, `gzip`, `patch`, or `python3` when already installed.
    - Fall back to `node <skill-dir>/scripts/<tool>.js` whenever the required native tool is missing (for example, offline `.docx`/`.xlsx`/`.pptx`/`.epub` extraction without `pandoc`/`openpyxl`, or HTML-to-Markdown cleanup).
@@ -79,6 +79,6 @@ For full flag reference, formats, and edge-case limits, read [references/tools-r
 
 - **Full-privilege execution warning**: Enabling `Allow JavaScript Execution` in LiteShell lets `js`/`node` scripts execute with **full provider privileges (not sandboxed)**. Only run trusted scripts and never execute untrusted code downloaded from the web.
 - **Fail-closed archive & patch extraction**: `zip.js`, `tar.js`, `gh-get.js`, and `patch.js` pre-validate all entries and destination conflicts **before writing any file**—rejecting `..`, absolute paths, drive letters, NUL bytes, symlinks, hardlinks, special device entries, encrypted archives, ZIP64, existing-file conflicts (`!force`), and unsupported patch features (binary, copy, symlink, mode-only diffs).
-- **Strict fail-loud parsing**: `convert.js` refuses multi-document YAML (`---`), multi-line plain YAML scalars, YAML anchors/tags, and duplicate keys in YAML/TOML instead of silently truncating or overwriting values. `patch.js` enforces exact line numbers and context lines (no fuzz/offset matching).
+- **Strict fail-loud parsing**: `convert.js` refuses multi-document YAML (`---`), multi-line plain YAML scalars, YAML anchors/tags, malformed INI/ENV lines, and duplicate keys in YAML/TOML/INI/ENV instead of silently truncating or overwriting values. `patch.js` enforces exact line numbers and context lines (no fuzz/offset matching).
 - **Memory & bomb caps**: Archive extraction defaults to `--max-mb 32` (enforceable mid-stream even against lying headers) and `10,000` entries; `office.js` defaults to `16 MB` and disables XML DTD/entity expansion.
 - **Secret handling**: Prefer environment-variable options (`crypto.js hmac --key-env`, `crypto.js jwt --verify-env`, `GITHUB_TOKEN` for `gh-get.js`). On LiteShell JSCore where CSPRNG is absent, `crypto.js uuid`/`rand` fails closed rather than falling back to insecure `Math.random()`.
