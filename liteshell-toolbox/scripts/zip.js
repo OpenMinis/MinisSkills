@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 'use strict';
-// liteshell-toolbox: zip.js (self-contained dual-runtime: Minis LiteShell js/node + Node.js 18+)
+// liteshell-toolbox: zip.js
+// Self-contained single-file script (Minis LiteShell js/node has no require/import loader).
+// Runs identically under Minis LiteShell (`node <script>`) and Node.js 18+.
 
-// --- src/lib/runtime.js ---
+// === Runtime Shim & Security Helpers (LiteShell js/node + Node.js 18+) ===
 // Shared dual-runtime shim (Minis LiteShell js/node + Node.js 18+) and common security helpers.
 
 const __IS_NODE = typeof process !== 'undefined' && Boolean(process.versions && process.versions.node);
@@ -21,6 +23,7 @@ function createRuntime() {
       isSymlink: st.isSymbolicLink(),
       size: st.size,
       mtimeMs: st.mtimeMs,
+      mode: st.mode & 0o7777,
     });
     return {
       isNode: true,
@@ -72,8 +75,9 @@ function createRuntime() {
           await fh.close();
         }
       },
-      async writeFile(p, data) {
+      async writeFile(p, data, opts = {}) {
         await nfs.writeFile(p, typeof data === 'string' ? te.encode(data) : data);
+        if (opts && opts.executable) await nfs.chmod(p, 0o755);
       },
       async rm(p) {
         await nfs.rm(p, { force: true });
@@ -193,6 +197,44 @@ async function assertNoSymlinkAncestors(rt, destRoot, rel) {
   }
 }
 
+async function precheckExtractionPlan(rt, destRoot, plan, force) {
+  const rootSt = await rt.stat(destRoot);
+  if (rootSt) {
+    if (rootSt.isSymlink) throw new Error(`refusing to extract into symlink destination: ${destRoot}`);
+    if (!rootSt.isDir) throw new Error(`destination exists and is not a directory: ${destRoot}`);
+  }
+  const plannedFiles = new Set();
+  const plannedDirs = new Set();
+  for (const item of plan) {
+    const segs = item.rel.split('/').filter(Boolean);
+    let prefix = '';
+    for (let i = 0; i < segs.length - 1; i++) {
+      prefix = prefix ? `${prefix}/${segs[i]}` : segs[i];
+      if (plannedFiles.has(prefix)) throw new Error(`archive file/directory path conflict: '${prefix}'`);
+      plannedDirs.add(prefix);
+    }
+    if (item.isDir) {
+      if (plannedFiles.has(item.rel)) throw new Error(`archive file/directory path conflict: '${item.rel}'`);
+      plannedDirs.add(item.rel);
+    } else {
+      if (plannedFiles.has(item.rel)) throw new Error(`duplicate archive entry target: '${item.rel}'`);
+      if (plannedDirs.has(item.rel)) throw new Error(`archive file/directory path conflict: '${item.rel}'`);
+      plannedFiles.add(item.rel);
+    }
+  }
+  for (const item of plan) {
+    await assertNoSymlinkAncestors(rt, destRoot, item.rel);
+    const existing = await rt.stat(item.target);
+    if (item.isDir) {
+      if (existing && !existing.isDir) throw new Error(`cannot overwrite file with directory: ${item.target}`);
+    } else if (existing) {
+      if (existing.isSymlink) throw new Error(`refusing to overwrite symlink: ${item.target}`);
+      if (existing.isDir) throw new Error(`cannot overwrite directory with file: ${item.target}`);
+      if (!force) throw new Error(`file exists (use -f to overwrite): ${item.target}`);
+    }
+  }
+}
+
 function parseLimitMb(raw, defaultMb, maxCapMb = 128) {
   if (raw === undefined) return defaultMb;
   const n = parseFloat(raw);
@@ -214,7 +256,7 @@ function runCli(mainFn, toolName) {
   return p;
 }
 
-// --- src/lib/deflate.js ---
+// === CRC-32, RFC 1951 Deflate/Inflate & RFC 1952 GZIP ===
 // Pure-JS CRC-32 (IEEE 802.3), RFC 1951 Deflate/Inflate, and RFC 1952 GZIP.
 
 const CRC_TABLE = new Uint32Array(256);
@@ -432,15 +474,47 @@ async function inflateRaw(src, maxOut, sleepFn) {
   return data;
 }
 
-async function deflateRaw(src, sleepFn) {
+function deflateStoredBlocks(src) {
   const n = src.length;
-  if (n < 16) {
-    const out = new Uint8Array(5 + n);
-    out[0] = 1;
-    out[1] = n & 0xff; out[2] = (n >>> 8) & 0xff;
-    out[3] = (~n) & 0xff; out[4] = ((~n) >>> 8) & 0xff;
-    out.set(src, 5);
-    return out;
+  const maxBlock = 65535;
+  const blocks = Math.max(1, Math.ceil(n / maxBlock));
+  const out = new Uint8Array(n + blocks * 5);
+  let inPos = 0, outPos = 0;
+  for (let b = 0; b < blocks; b++) {
+    const len = Math.min(maxBlock, n - inPos);
+    const isFinal = b === blocks - 1 ? 1 : 0;
+    out[outPos++] = isFinal; // BFINAL | BTYPE=00 (stored)
+    out[outPos++] = len & 0xff;
+    out[outPos++] = (len >>> 8) & 0xff;
+    out[outPos++] = (~len) & 0xff;
+    out[outPos++] = ((~len) >>> 8) & 0xff;
+    if (len > 0) {
+      out.set(src.subarray(inPos, inPos + len), outPos);
+      inPos += len;
+      outPos += len;
+    }
+  }
+  return out;
+}
+
+async function deflateRaw(src, sleepFn, _isProbe = false) {
+  const n = src.length;
+  if (n < 16) return deflateStoredBlocks(src);
+
+  // Fast incompressibility probe for large buffers (> 64 KB):
+  // If both head (32 KB) and mid (16 KB) slices fail to shrink by >= 2%,
+  // emit valid RFC 1951 stored blocks in milliseconds instead of scanning millions of high-entropy bytes.
+  if (!_isProbe && n > 65536) {
+    const headSample = src.subarray(0, 32768);
+    const headDef = await deflateRaw(headSample, sleepFn, true);
+    if (headDef.length >= headSample.length * 0.98) {
+      const midOff = Math.floor((n - 16384) / 2);
+      const midSample = src.subarray(midOff, midOff + 16384);
+      const midDef = await deflateRaw(midSample, sleepFn, true);
+      if (midDef.length >= midSample.length * 0.98) {
+        return deflateStoredBlocks(src);
+      }
+    }
   }
 
   let out = new Uint8Array(Math.max(256, n + (n >> 3) + 64));
@@ -591,7 +665,7 @@ async function gzipDecompress(src, maxOut, sleepFn) {
   return merged;
 }
 
-// --- src/lib/zip-core.js ---
+// === ZIP Container Core ===
 // Shared ZIP container parser and writer (Store + Deflate, strict safety checks).
 
 
@@ -656,7 +730,8 @@ function parseZipCentralDirectory(buf, maxEntries = 10000) {
     const isSymlink = modeType === 0o120000;
     const isUnixDir = modeType === 0o040000;
     const isSpecial = modeType !== 0 && modeType !== 0o100000 && modeType !== 0o040000;
-    entries.push({ name, flags, method, crc, compSize, uncompSize, lfhOff, isSymlink, isUnixDir, isSpecial });
+    const isExec = (verMade >>> 8) === 3 && !isSymlink && !isUnixDir && !isSpecial && Boolean(unixMode & 0o111);
+    entries.push({ name, flags, method, crc, compSize, uncompSize, lfhOff, isSymlink, isUnixDir, isSpecial, isExec });
     p += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
@@ -747,7 +822,8 @@ async function buildZipArchive(records, forceStore, sleepFn) {
     cv.setUint32(20, comp.length, true);
     cv.setUint32(24, raw.length, true);
     cv.setUint16(28, nameBytes.length, true);
-    cv.setUint32(38, rec.isDir ? (((0o040755 << 16) | 0x10) >>> 0) : ((0o100644 << 16) >>> 0), true);
+    const fileMode = rec.isExec ? 0o100755 : 0o100644;
+    cv.setUint32(38, rec.isDir ? (((0o040755 << 16) | 0x10) >>> 0) : ((fileMode << 16) >>> 0), true);
     cv.setUint32(42, offset, true);
     cd.set(nameBytes, 46);
 
@@ -776,7 +852,7 @@ async function buildZipArchive(records, forceStore, sleepFn) {
   return { archive, count: cdParts.length, totalRaw, totalComp };
 }
 
-// --- src/tools/zip.js ---
+// === CLI Implementation (zip.js) ===
 // LiteShell Toolbox: zip.js (Store + RFC 1951 Deflate/Inflate)
 
 
@@ -806,7 +882,7 @@ async function collectPackRecords(rt, inputPaths, outPath) {
     if (st.isSymlink) { console.error(`zip: skipping symlink '${absPath}'`); return; }
     if (st.isDir) {
       const dirName = zipRel.endsWith('/') ? zipRel : zipRel + '/';
-      addRec({ absPath, zipName: dirName, isDir: true, mtimeMs: st.mtimeMs || Date.now(), data: new Uint8Array(0) });
+      addRec({ absPath, zipName: dirName, isDir: true, isExec: false, mtimeMs: st.mtimeMs || Date.now(), data: new Uint8Array(0) });
       const entries = await rt.readdir(absPath);
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const e of entries) {
@@ -820,7 +896,14 @@ async function collectPackRecords(rt, inputPaths, outPath) {
         console.error(`zip: skipping output archive itself '${outPath}'`);
         return;
       }
-      addRec({ absPath, zipName: zipRel, isDir: false, mtimeMs: st.mtimeMs || Date.now(), data: null });
+      addRec({
+        absPath,
+        zipName: zipRel,
+        isDir: false,
+        isExec: Boolean(st.mode && (st.mode & 0o111)),
+        mtimeMs: st.mtimeMs || Date.now(),
+        data: null,
+      });
     }
   };
 
@@ -880,7 +963,7 @@ async function cmdUnpack(rt, rest) {
   const destRoot = rt.resolve(pos[1] || '.');
   const maxBytes = Math.floor(maxMb * 1024 * 1024);
 
-  // Fail-closed pre-validation of all entries before touching the filesystem
+  // Phase 1: Fail-closed pre-validation of all entries AND all destination conflicts before touching disk
   const plan = [];
   for (const e of entries) {
     if (e.flags & 0x0001) throw new Error(`encrypted entry not supported: ${e.name}`);
@@ -893,31 +976,24 @@ async function cmdUnpack(rt, rest) {
     plan.push({ entry: e, rel, isDir: isDir || e.isUnixDir, target });
   }
 
+  await precheckExtractionPlan(rt, destRoot, plan, force);
   await rt.mkdir(destRoot, { recursive: true });
 
+  // Phase 2: Extract validated plan
   let extractedBytes = 0, fileCount = 0;
   for (const item of plan) {
     await rt.sleep(0);
-    const { entry, rel, isDir, target } = item;
-    await assertNoSymlinkAncestors(rt, destRoot, rel);
+    const { entry, isDir, target } = item;
     if (isDir) {
       await rt.mkdir(target, { recursive: true });
       continue;
     }
     const parent = target.slice(0, target.lastIndexOf('/')) || '/';
     await rt.mkdir(parent, { recursive: true });
-
-    const existing = await rt.stat(target);
-    if (existing) {
-      if (existing.isSymlink) throw new Error(`refusing to overwrite symlink: ${target}`);
-      if (existing.isDir) throw new Error(`cannot overwrite directory with file: ${target}`);
-      if (!force) throw new Error(`file exists (use -f to overwrite): ${target}`);
-    }
-
     const budget = maxBytes - extractedBytes;
     const raw = await extractZipEntryBytes(buf, entry, budget, rt.sleep);
     extractedBytes += raw.length;
-    await rt.writeFile(target, raw);
+    await rt.writeFile(target, raw, { executable: entry.isExec });
     fileCount++;
   }
   console.log(`Unpacked ${fileCount} files (${extractedBytes} bytes) -> ${pos[1] || '.'}`);
@@ -934,7 +1010,7 @@ async function main(rt) {
   } else if (cmd === 'unpack') {
     await cmdUnpack(rt, rt.args.slice(1));
   } else {
-    throw new Error(`unknown subcommand '${cmd}' (run with --help)`);
+    throw new Error(`unknown subcommand '${cmd}' (run with -h)`);
   }
 }
 

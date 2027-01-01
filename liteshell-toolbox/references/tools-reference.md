@@ -1,6 +1,8 @@
 # LiteShell Toolbox — Detailed Tool Reference
 
-All scripts are self-contained and run identically via `node <skill-dir>/scripts/<tool>.js` on Minis LiteShell (`allowJs` enabled) and Node.js 18+.
+All scripts are self-contained and run identically via `node <skill-dir>/scripts/<tool>.js` on Minis LiteShell (`allowJs` enabled; note that `js`/`node` runs with full provider privileges, not sandboxed) and Node.js 18+.
+
+> **Help flag note**: On LiteShell, pass `-h` (or `node -- <script> --help`) to print script usage, because LiteShell's built-in `node` intercepts bare `--help`.
 
 ---
 
@@ -12,9 +14,10 @@ node scripts/zip.js list <archive.zip>
 node scripts/zip.js unpack [-f|--force] [--max-mb N] <archive.zip> [dest_dir]
 ```
 
-- Automatically falls back to Store (`method 0`) when Deflate does not shrink a file (e.g., images, random binary, `< 16 B`).
+- Uses a fast 32 KB + 16 KB incompressibility probe on large files (`> 64 KB`) and automatically falls back to Store (`method 0`) when Deflate does not shrink a file (keeps multi-MB random/media archives fast).
 - Skips symlinks and skips the output archive itself during `pack`; rejects duplicate archive entry names.
-- Pre-validates all Central Directory entries before writing on `unpack`: rejects Zip-Slip, Unix symlinks (`0o120000`), special file types, encrypted entries, ZIP64, and CRC-32 / size mismatches.
+- Pre-validates **all** Central Directory entries and **all** destination conflicts (existing files without `-f`, directory/file clashes, duplicate targets, symlink ancestors) **before writing any file**; rejects Zip-Slip, Unix symlinks (`0o120000`), special file types, encrypted entries, ZIP64, and CRC-32 / size mismatches.
+- Preserves Unix executable bits (`0o755` vs `0o644`) on Node.js round-trips (never restores setuid/setgid/sticky). LiteShell's MemFS/WebDAV does not store POSIX mode bits.
 - Default extraction limit: `--max-mb 32` (max `128`), `10,000` entries.
 
 ---
@@ -31,7 +34,8 @@ node scripts/tar.js gunzip [-f|--force] [--max-mb N] <in.gz> <out_file>
 
 - `pack` enables GZIP automatically when the output filename ends with `.tar.gz`, `.tgz`, or `.gz`, and emits PAX extended headers for paths longer than 99 bytes or containing non-ASCII UTF-8 characters.
 - `list` and `unpack` auto-detect GZIP magic bytes (`1f 8b`) and parse USTAR, PAX (`x`/`g`), and GNU LongName (`L`) headers.
-- Rejects symlinks (`2`), hardlinks (`1`), device/FIFO entries, Tar-Slip paths (after PAX resolution), and GZIP CRC-32/ISIZE mismatches.
+- Pre-validates all entries and destination conflicts before writing anything; rejects symlinks (`2`), hardlinks (`1`), device/FIFO entries, Tar-Slip paths (after PAX resolution), and GZIP CRC-32/ISIZE mismatches.
+- Preserves executable bits (`0o755`/`0o644`) on Node.js round-trips (LiteShell MemFS/WebDAV does not persist POSIX mode bits).
 
 ---
 
@@ -42,8 +46,9 @@ node scripts/office.js info [--max-mb N] <file.docx|xlsx|pptx|epub>
 node scripts/office.js extract [--sheet NAME|INDEX] [--format md|csv|json] [--max-mb N] <file>
 ```
 
-- **`.docx`**: headings (`Heading1..6`), paragraphs, list items, and Markdown pipe tables.
-- **`.xlsx`**: lists sheets with `info`; extracts a single sheet (`--sheet Sales` or `--sheet 1`, 1-based) or all sheets as `md`, `csv`, or `json` (first row as keys). Resolves shared strings, inline strings, booleans, and sparse column coordinates (`A1`, `AA5`).
+- **`.docx`**: extracts headings (`Heading1..6`), paragraphs, list items, and Markdown pipe tables—including content wrapped inside `<w:sdt>` content controls—while skipping deleted tracked revisions (`<w:del>`).
+- **`.xlsx`**: lists sheets with `info`; extracts a single sheet (`--sheet Sales` or `--sheet 1`, 1-based) or all sheets as `md`, `csv`, or `json`.
+  - In `json` mode, numeric cells emit native JSON `number` values, booleans emit `boolean`, date-formatted cells (via `xl/styles.xml` and `date1904`) emit ISO-8601 strings (`YYYY-MM-DD` / `YYYY-MM-DDTHH:MM:SSZ`), and duplicate header names are deduplicated (`Amount`, `Amount_2`, ...) so no columns are lost.
 - **`.pptx`**: extracts slides in numerical order plus speaker notes (`notesSlideN.xml`).
 - **`.epub`**: parses `META-INF/container.xml` → OPF manifest/spine → extracts chapters in reading order.
 - Security: default `--max-mb 16` (max `64`), rejects ZIP traversal in internal rels/OPF paths, ignores XML DTD/entity definitions (no XXE / Billion Laughs).
@@ -53,14 +58,15 @@ node scripts/office.js extract [--sheet NAME|INDEX] [--format md|csv|json] [--ma
 ## 4. `convert.js` — Structured Data Converter
 
 ```sh
-node convert.js --from <csv|tsv|yaml|toml|ini|env|json> --to <json|csv|tsv|md|yaml|ini|env> [--no-header] [--max-mb N] [file|-]
+node scripts/convert.js --from <csv|tsv|yaml|toml|ini|env|json> --to <json|csv|tsv|md|yaml|ini|env> [--no-header] [--max-mb N] [file|-]
 ```
 
 - Reads a file or `stdin` (default limit `16 MB`, max nesting depth `64`).
 - Rejects prototype-polluting keys (`__proto__`, `constructor`, `prototype`).
-- **CSV / TSV**: full RFC 4180 quoted field, embedded newline, and escaped quote (`""`) support.
-- **YAML**: practical config subset (mappings, nested objects, sequences, flow `[...]`/`{...}`, block scalars `|`/`>`, quoted scalars, comments). Explicitly fails on unsupported YAML anchors (`&`/`*`), merge keys (`<<`), or custom tags (`!tag`) instead of misparsing.
-- **TOML**: tables `[a.b]`, array of tables `[[items]]`, inline tables, multiline arrays, strings, numbers, booleans.
+- **CSV / TSV**: full RFC 4180 quoted field, embedded newline, and escaped quote (`""`) support; duplicate headers are deduplicated (`col`, `col_2`, ...).
+- **YAML**: strict practical config subset (mappings, nested objects, sequences, flow `[...]`/`{...}`, block scalars `|`/`>`, quoted scalars, comments). Fails loudly on multi-document streams (`---`), multi-line plain scalars, duplicate keys, anchors/aliases (`&`/`*`), merge keys (`<<`), custom tags (`!tag`), or trailing unparsed content.
+- **TOML**: tables `[a.b]`, array of tables `[[items]]`, inline tables, multiline arrays, and `"""`/`'''` multiline strings. Fails loudly on duplicate keys or duplicate table definitions.
+- **INI / ENV**: fails loudly on malformed lines missing `=`.
 
 ---
 
@@ -83,9 +89,10 @@ node scripts/html2md.js [--mode md|meta|links|tables] [--base URL] [--max-mb N] 
 node scripts/patch.js [--check] [-R|--reverse] [-p N] [--dir DIR] [patch_file|-]
 ```
 
-- Supports multi-file diffs, file creation (`--- /dev/null`), file deletion (`+++ /dev/null`), and `\ No newline at end of file`.
-- Auto-strips git `a/` and `b/` prefixes when `-p` is omitted.
-- **Two-phase atomic apply**: validates all target paths (contained inside `--dir`, no `..`, no symlinks) and verifies every hunk in memory before writing any file. Fails closed on any context mismatch.
+- Supports multi-file diffs, file creation (`--- /dev/null`), file deletion (`+++ /dev/null`), git renames (`rename from`/`rename to`, pure 100% renames and renames with edits, including `-R` reversal), git C-style octal-escaped UTF-8 paths (`"a/\344\270\255.txt"`), and `\ No newline at end of file`.
+- **Strict matching**: hunks match exact line numbers and context lines (no fuzz/offset matching).
+- **Fail-loud unsupported diffs**: refuses binary patches, git symlink patches (`mode 120000`), `copy from`/`copy to`, and mode-only diffs without hunks instead of silently dropping them.
+- **Two-phase atomic apply**: validates all target paths (contained inside `--dir`, no `..`, no symlinks) and applies all hunks in memory before modifying any file.
 
 ---
 
@@ -118,7 +125,7 @@ node scripts/gh-get.js [--ref BRANCH|TAG|SHA] [--subdir PATH] [--max-mb N] [-f|-
 - Requires network access enabled in LiteShell.
 - Strictly validates `owner/repo` and `ref`; only connects to `https://api.github.com` and `https://codeload.github.com`.
 - Uses `GITHUB_TOKEN` from environment if set (never printed or logged).
-- Strips GitHub's wrapper directory and extracts with full Zip-Slip, Zip-Bomb (`--max-mb`, default `32`), CRC-32, and no-clobber protection (repo symlinks are safely skipped).
+- Strips GitHub's wrapper directory and pre-validates all destination conflicts before extracting with full Zip-Slip, Zip-Bomb (`--max-mb`, default `32`), CRC-32, and no-clobber protection (repo symlinks are safely skipped).
 
 ---
 
