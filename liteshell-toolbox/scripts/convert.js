@@ -570,7 +570,8 @@ function yamlBlockBaseIndent(indent, content) {
 }
 
 function parseYaml(text) {
-  const rawLines = text.replace(/\r\n/g, '\n').split('\n');
+  const normText = text.replace(/\r\n/g, '\n');
+  const rawLines = normText.endsWith('\n') ? normText.slice(0, -1).split('\n') : normText.split('\n');
   const lines = [];
   let seenDocStart = false;
   let seenDocEnd = false;
@@ -637,6 +638,31 @@ function parseYaml(text) {
     }
   };
 
+  const foldYamlLines = (contentLines) => {
+    let out = '';
+    let prevKind = null;
+    let pendingEmpty = 0;
+    for (let i = 0; i < contentLines.length; i++) {
+      const line = contentLines[i];
+      if (line === '') {
+        pendingEmpty++;
+        continue;
+      }
+      const kind = (line[0] === ' ' || line[0] === '\t') ? 'indented' : 'normal';
+      if (prevKind === null) {
+        if (pendingEmpty > 0) out += '\n'.repeat(pendingEmpty);
+      } else if (prevKind === 'normal' && kind === 'normal') {
+        out += pendingEmpty === 0 ? ' ' : '\n'.repeat(pendingEmpty);
+      } else {
+        out += '\n'.repeat(pendingEmpty + 1);
+      }
+      out += line;
+      prevKind = kind;
+      pendingEmpty = 0;
+    }
+    return out;
+  };
+
   const parseBlockScalar = (style, baseIndent, startLineNo) => {
     const chomp = style[1] || '';
     const collected = [];
@@ -650,12 +676,15 @@ function parseYaml(text) {
       collected.push(rl.slice(Math.min(blockIndent, ind)));
       while (pos < lines.length && lines[pos].lineNo <= j + 1) pos++;
     }
-    let res = style[0] === '>'
-      ? collected.join('\n').replace(/([^\n])\n(?=[^\n])/g, '$1 ')
-      : collected.join('\n');
-    if (chomp === '-') res = res.replace(/\n+$/, '');
-    else if (chomp !== '+') res = res.replace(/\n+$/, '') + '\n';
-    return res;
+    let end = collected.length;
+    while (end > 0 && collected[end - 1] === '') end--;
+    const trailCount = collected.length - end;
+    const contentLines = collected.slice(0, end);
+    if (!contentLines.length) return chomp === '+' ? '\n'.repeat(trailCount) : '';
+    const body = style[0] === '>' ? foldYamlLines(contentLines) : contentLines.join('\n');
+    if (chomp === '-') return body;
+    if (chomp === '+') return body + '\n' + '\n'.repeat(trailCount);
+    return body + '\n';
   };
 
   const parseNode = (minIndent, depth) => {

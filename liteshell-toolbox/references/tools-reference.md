@@ -13,8 +13,8 @@ node scripts/zip.js unpack [-f|--force] [--max-mb N] <archive.zip> [dest_dir]
 ```
 
 - Uses a fast 32 KB + 16 KB incompressibility probe on large files (`> 64 KB`) and automatically falls back to Store (`method 0`) when Deflate does not shrink a file (keeps multi-MB random/media archives fast).
-- Skips symlinks and skips the output archive itself during `pack`; rejects duplicate archive entry names.
-- Pre-validates **all** Central Directory entries and **all** destination conflicts (existing files without `-f`, directory/file clashes, duplicate targets, symlink ancestors) **before writing any file**; rejects Zip-Slip, Unix symlinks (`0o120000`), special file types, encrypted entries, ZIP64, and CRC-32 / size mismatches.
+- `pack` archives each input path under its basename (e.g., `pack out.zip dir/a.txt` stores `a.txt`; pass the directory `pack out.zip dir` to keep `dir/a.txt`), skips symlinks and the output archive itself, and rejects duplicate archive entry names.
+- Pre-validates **all** Central Directory entries and **all** destination conflicts (existing files without `-f`, directory/file clashes, duplicate targets, symlink ancestors, non-directory parent files) **before writing any file**; rejects Zip-Slip, Unix symlinks (`0o120000`), special file types, encrypted entries, ZIP64, and CRC-32 / size mismatches.
 - Preserves Unix executable bits (`0o755` vs `0o644`) on Node.js round-trips (never restores setuid/setgid/sticky). LiteShell's MemFS/WebDAV does not store POSIX mode bits; `unpack` prints a stderr notice when executable entries are present on LiteShell.
 - Default extraction limit: `--max-mb 32` (max `128`), `10,000` entries.
 
@@ -30,9 +30,9 @@ node scripts/tar.js gzip <in_file> <out.gz>
 node scripts/tar.js gunzip [-f|--force] [--max-mb N] <in.gz> <out_file>
 ```
 
-- `pack` enables GZIP automatically when the output filename ends with `.tar.gz`, `.tgz`, or `.gz`, and emits PAX extended headers for paths longer than 99 bytes or containing non-ASCII UTF-8 characters.
+- `pack` archives each input path under its basename (pass a parent directory to preserve subdirectories), enables GZIP automatically when the output filename ends with `.tar.gz`, `.tgz`, or `.gz`, and emits PAX extended headers for paths longer than 99 bytes or containing non-ASCII UTF-8 characters.
 - `list` and `unpack` auto-detect GZIP magic bytes (`1f 8b`) and parse USTAR, PAX (`x`/`g`), and GNU LongName (`L`) headers.
-- Pre-validates all entries and destination conflicts before writing anything; rejects symlinks (`2`), hardlinks (`1`), device/FIFO entries, Tar-Slip paths (after PAX resolution), and GZIP CRC-32/ISIZE mismatches.
+- Pre-validates all entries, non-directory parent paths, and destination conflicts before writing anything; rejects symlinks (`2`), hardlinks (`1`), device/FIFO entries, Tar-Slip paths (after PAX resolution), and GZIP CRC-32/ISIZE mismatches.
 - Preserves executable bits (`0o755`/`0o644`) on Node.js round-trips; prints a stderr notice when executable entries are unpacked on LiteShell (no POSIX `chmod`).
 
 ---
