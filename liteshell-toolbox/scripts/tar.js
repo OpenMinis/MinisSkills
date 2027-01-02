@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 'use strict';
-// liteshell-toolbox: tar.js (self-contained dual-runtime: Minis LiteShell js/node + Node.js 18+)
+// liteshell-toolbox: tar.js
+// Self-contained single-file script (Minis LiteShell js/node has no require/import loader).
+// Runs identically under Minis LiteShell (`node <script>`) and Node.js 18+.
 
-// --- src/lib/runtime.js ---
+// === Runtime Shim & Security Helpers (LiteShell js/node + Node.js 18+) ===
 // Shared dual-runtime shim (Minis LiteShell js/node + Node.js 18+) and common security helpers.
 
 const __IS_NODE = typeof process !== 'undefined' && Boolean(process.versions && process.versions.node);
@@ -21,6 +23,7 @@ function createRuntime() {
       isSymlink: st.isSymbolicLink(),
       size: st.size,
       mtimeMs: st.mtimeMs,
+      mode: st.mode & 0o7777,
     });
     return {
       isNode: true,
@@ -72,8 +75,10 @@ function createRuntime() {
           await fh.close();
         }
       },
-      async writeFile(p, data) {
+      async writeFile(p, data, opts = {}) {
         await nfs.writeFile(p, typeof data === 'string' ? te.encode(data) : data);
+        if (opts && opts.mode !== undefined) await nfs.chmod(p, opts.mode);
+        else if (opts && opts.executable) await nfs.chmod(p, 0o755);
       },
       async rm(p) {
         await nfs.rm(p, { force: true });
@@ -127,6 +132,7 @@ function createRuntime() {
       const e = Math.max(s, Math.min(all.length, s + Math.max(0, length)));
       return all.subarray(s, e);
     },
+    // LiteShell MemFS/WebDAV has no POSIX chmod/mode API; executable/mode bits are preserved on Node.js only.
     writeFile: (p, data) => fs.writeFile(p, data),
     rm: (p) => fs.rm(p, { force: true }),
     async readStdinBytes(maxBytes = 16 * 1024 * 1024) {
@@ -190,6 +196,47 @@ async function assertNoSymlinkAncestors(rt, destRoot, rel) {
     if (st && st.isSymlink) {
       throw new Error(`refusing to traverse or overwrite symlink: ${cur}`);
     }
+    if (i < segs.length - 1 && st && !st.isDir) {
+      throw new Error(`parent path exists and is not a directory: ${cur}`);
+    }
+  }
+}
+
+async function precheckExtractionPlan(rt, destRoot, plan, force) {
+  const rootSt = await rt.stat(destRoot);
+  if (rootSt) {
+    if (rootSt.isSymlink) throw new Error(`refusing to extract into symlink destination: ${destRoot}`);
+    if (!rootSt.isDir) throw new Error(`destination exists and is not a directory: ${destRoot}`);
+  }
+  const plannedFiles = new Set();
+  const plannedDirs = new Set();
+  for (const item of plan) {
+    const segs = item.rel.split('/').filter(Boolean);
+    let prefix = '';
+    for (let i = 0; i < segs.length - 1; i++) {
+      prefix = prefix ? `${prefix}/${segs[i]}` : segs[i];
+      if (plannedFiles.has(prefix)) throw new Error(`archive file/directory path conflict: '${prefix}'`);
+      plannedDirs.add(prefix);
+    }
+    if (item.isDir) {
+      if (plannedFiles.has(item.rel)) throw new Error(`archive file/directory path conflict: '${item.rel}'`);
+      plannedDirs.add(item.rel);
+    } else {
+      if (plannedFiles.has(item.rel)) throw new Error(`duplicate archive entry target: '${item.rel}'`);
+      if (plannedDirs.has(item.rel)) throw new Error(`archive file/directory path conflict: '${item.rel}'`);
+      plannedFiles.add(item.rel);
+    }
+  }
+  for (const item of plan) {
+    await assertNoSymlinkAncestors(rt, destRoot, item.rel);
+    const existing = await rt.stat(item.target);
+    if (item.isDir) {
+      if (existing && !existing.isDir) throw new Error(`cannot overwrite file with directory: ${item.target}`);
+    } else if (existing) {
+      if (existing.isSymlink) throw new Error(`refusing to overwrite symlink: ${item.target}`);
+      if (existing.isDir) throw new Error(`cannot overwrite directory with file: ${item.target}`);
+      if (!force) throw new Error(`file exists (use -f to overwrite): ${item.target}`);
+    }
   }
 }
 
@@ -214,7 +261,7 @@ function runCli(mainFn, toolName) {
   return p;
 }
 
-// --- src/lib/deflate.js ---
+// === CRC-32, RFC 1951 Deflate/Inflate & RFC 1952 GZIP ===
 // Pure-JS CRC-32 (IEEE 802.3), RFC 1951 Deflate/Inflate, and RFC 1952 GZIP.
 
 const CRC_TABLE = new Uint32Array(256);
@@ -432,15 +479,47 @@ async function inflateRaw(src, maxOut, sleepFn) {
   return data;
 }
 
-async function deflateRaw(src, sleepFn) {
+function deflateStoredBlocks(src) {
   const n = src.length;
-  if (n < 16) {
-    const out = new Uint8Array(5 + n);
-    out[0] = 1;
-    out[1] = n & 0xff; out[2] = (n >>> 8) & 0xff;
-    out[3] = (~n) & 0xff; out[4] = ((~n) >>> 8) & 0xff;
-    out.set(src, 5);
-    return out;
+  const maxBlock = 65535;
+  const blocks = Math.max(1, Math.ceil(n / maxBlock));
+  const out = new Uint8Array(n + blocks * 5);
+  let inPos = 0, outPos = 0;
+  for (let b = 0; b < blocks; b++) {
+    const len = Math.min(maxBlock, n - inPos);
+    const isFinal = b === blocks - 1 ? 1 : 0;
+    out[outPos++] = isFinal; // BFINAL | BTYPE=00 (stored)
+    out[outPos++] = len & 0xff;
+    out[outPos++] = (len >>> 8) & 0xff;
+    out[outPos++] = (~len) & 0xff;
+    out[outPos++] = ((~len) >>> 8) & 0xff;
+    if (len > 0) {
+      out.set(src.subarray(inPos, inPos + len), outPos);
+      inPos += len;
+      outPos += len;
+    }
+  }
+  return out;
+}
+
+async function deflateRaw(src, sleepFn, _isProbe = false) {
+  const n = src.length;
+  if (n < 16) return deflateStoredBlocks(src);
+
+  // Fast incompressibility probe for large buffers (> 64 KB):
+  // If both head (32 KB) and mid (16 KB) slices fail to shrink by >= 2%,
+  // emit valid RFC 1951 stored blocks in milliseconds instead of scanning millions of high-entropy bytes.
+  if (!_isProbe && n > 65536) {
+    const headSample = src.subarray(0, 32768);
+    const headDef = await deflateRaw(headSample, sleepFn, true);
+    if (headDef.length >= headSample.length * 0.98) {
+      const midOff = Math.floor((n - 16384) / 2);
+      const midSample = src.subarray(midOff, midOff + 16384);
+      const midDef = await deflateRaw(midSample, sleepFn, true);
+      if (midDef.length >= midSample.length * 0.98) {
+        return deflateStoredBlocks(src);
+      }
+    }
   }
 
   let out = new Uint8Array(Math.max(256, n + (n >> 3) + 64));
@@ -591,7 +670,7 @@ async function gzipDecompress(src, maxOut, sleepFn) {
   return merged;
 }
 
-// --- src/tools/tar.js ---
+// === CLI Implementation (tar.js) ===
 // LiteShell Toolbox: tar.js (.tar / .tar.gz / .tgz / .gz pack, list, unpack, gzip, gunzip)
 
 
@@ -619,7 +698,6 @@ function readTarStr(buf, off, len) {
 }
 
 function readTarOctal(buf, off, len) {
-  // Handle GNU base-256 (high bit set)
   if ((buf[off] & 0x80) !== 0) {
     let val = buf[off] & 0x7f;
     for (let i = 1; i < len; i++) val = val * 256 + buf[off + i];
@@ -666,7 +744,7 @@ function parsePaxRecords(bytes) {
 function parseTarEntries(buf) {
   const entries = [];
   let off = 0;
-  let globalPax = Object.create(null);
+  const globalPax = Object.create(null);
   let nextPax = null;
   let nextGnuLongName = null;
 
@@ -679,6 +757,7 @@ function parseTarEntries(buf) {
     if (!verifyTarChecksum(hdr)) throw new Error(`corrupt tar header checksum at offset ${off}`);
 
     const rawName = readTarStr(hdr, 0, 100);
+    const mode = readTarOctal(hdr, 100, 8);
     const prefix = readTarStr(hdr, 345, 155);
     const typeFlag = hdr[156] === 0 ? '0' : String.fromCharCode(hdr[156]);
     let size = readTarOctal(hdr, 124, 12);
@@ -710,7 +789,6 @@ function parseTarEntries(buf) {
       continue;
     }
     if (typeFlag === 'K') {
-      // GNU LongLink — ignore payload; link entry itself will be rejected below
       off = dataStart + padded;
       continue;
     }
@@ -726,6 +804,8 @@ function parseTarEntries(buf) {
     entries.push({
       name,
       typeFlag,
+      mode,
+      isExec: typeFlag === '0' && Boolean(mode & 0o111),
       size,
       mtime,
       data: typeFlag === '0' ? buf.subarray(dataStart, dataStart + size) : new Uint8Array(0),
@@ -801,7 +881,7 @@ async function collectPackRecords(rt, inputPaths, outPath) {
     if (st.isSymlink) { console.error(`tar: skipping symlink '${absPath}'`); return; }
     if (st.isDir) {
       const dirName = tarRel.endsWith('/') ? tarRel : tarRel + '/';
-      addRec({ absPath, tarName: dirName, isDir: true, mtimeSec: Math.floor((st.mtimeMs || Date.now()) / 1000), data: new Uint8Array(0) });
+      addRec({ absPath, tarName: dirName, isDir: true, isExec: false, mtimeSec: Math.floor((st.mtimeMs || Date.now()) / 1000), data: new Uint8Array(0) });
       const entries = await rt.readdir(absPath);
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const e of entries) {
@@ -815,7 +895,14 @@ async function collectPackRecords(rt, inputPaths, outPath) {
         console.error(`tar: skipping output archive itself '${outPath}'`);
         return;
       }
-      addRec({ absPath, tarName: tarRel, isDir: false, mtimeSec: Math.floor((st.mtimeMs || Date.now()) / 1000), data: null });
+      addRec({
+        absPath,
+        tarName: tarRel,
+        isDir: false,
+        isExec: Boolean(st.mode && (st.mode & 0o111)),
+        mtimeSec: Math.floor((st.mtimeMs || Date.now()) / 1000),
+        data: null,
+      });
     }
   };
   for (const raw of inputPaths) {
@@ -855,7 +942,8 @@ async function cmdPack(rt, rest) {
       totalLen += pax.length;
     }
     const shortName = needsPax ? rec.tarName.slice(0, 99) : rec.tarName;
-    const hdr = buildTarHeader(shortName, rec.data.length, rec.isDir ? 0o755 : 0o644, rec.mtimeSec, rec.isDir ? '5' : '0');
+    const mode = rec.isDir ? 0o755 : (rec.isExec ? 0o755 : 0o644);
+    const hdr = buildTarHeader(shortName, rec.data.length, mode, rec.mtimeSec, rec.isDir ? '5' : '0');
     blocks.push(hdr);
     totalLen += 512;
     if (!rec.isDir && rec.data.length > 0) {
@@ -918,12 +1006,11 @@ async function cmdUnpack(rt, rest) {
   if (pos.length < 1 || pos.length > 2) throw new Error('usage: tar.js unpack [-f|--force] [--max-mb N] <archive.tar[.gz]> [dest_dir]');
 
   const maxBytes = Math.floor(maxMb * 1024 * 1024);
-  // Allow slightly larger tar container overhead (512-byte headers) while strictly capping extracted payload bytes
   const tarBuf = await loadTarBuffer(rt, pos[0], maxBytes + Math.min(maxBytes, 16 * 1024 * 1024));
   const entries = parseTarEntries(tarBuf);
   const destRoot = rt.resolve(pos[1] || '.');
 
-  // Pre-validate all entries fail-closed before touching the filesystem
+  // Phase 1: Pre-validate all entries AND destination conflicts before touching disk
   const plan = [];
   let plannedBytes = 0;
   for (const e of entries) {
@@ -933,7 +1020,6 @@ async function cmdUnpack(rt, rest) {
     if (e.typeFlag !== '0' && e.typeFlag !== '5') {
       throw new Error(`refusing to extract non-regular tar entry (type '${e.typeFlag}'): ${e.name}`);
     }
-    // Strip leading './' commonly emitted by BSD/GNU tar
     const cleaned = e.name.replace(/^(?:\.\/)+/, '');
     if (!cleaned || cleaned === '.') continue;
     const { rel, isDir } = assertSafeRelPath(cleaned, 'tar entry');
@@ -947,30 +1033,29 @@ async function cmdUnpack(rt, rest) {
     plan.push({ entry: e, rel, isDir: isDirEntry, target });
   }
 
+  await precheckExtractionPlan(rt, destRoot, plan, force);
   await rt.mkdir(destRoot, { recursive: true });
 
-  let extractedBytes = 0, fileCount = 0;
+  // Phase 2: Write validated files
+  let extractedBytes = 0, fileCount = 0, execSkipped = 0;
   for (const item of plan) {
     await rt.sleep(0);
-    const { entry, rel, isDir, target } = item;
-    await assertNoSymlinkAncestors(rt, destRoot, rel);
+    const { entry, isDir, target } = item;
     if (isDir) {
       await rt.mkdir(target, { recursive: true });
       continue;
     }
     const parent = target.slice(0, target.lastIndexOf('/')) || '/';
     await rt.mkdir(parent, { recursive: true });
-    const existing = await rt.stat(target);
-    if (existing) {
-      if (existing.isSymlink) throw new Error(`refusing to overwrite symlink: ${target}`);
-      if (existing.isDir) throw new Error(`cannot overwrite directory with file: ${target}`);
-      if (!force) throw new Error(`file exists (use -f to overwrite): ${target}`);
-    }
-    await rt.writeFile(target, entry.data);
+    if (entry.isExec && !rt.isNode) execSkipped++;
+    await rt.writeFile(target, entry.data, { executable: entry.isExec });
     extractedBytes += entry.data.length;
     fileCount++;
   }
   console.log(`Unpacked ${fileCount} files (${extractedBytes} bytes) -> ${pos[1] || '.'}`);
+  if (execSkipped > 0) {
+    console.error(`tar: note: ${execSkipped} executable bit(s) not preserved on LiteShell (no POSIX chmod)`);
+  }
 }
 
 async function cmdGzip(rt, rest) {
@@ -978,8 +1063,12 @@ async function cmdGzip(rt, rest) {
   const raw = await rt.readFile(rest[0]);
   const gz = await gzipCompress(raw, rt.sleep, Math.floor(Date.now() / 1000));
   await rt.writeFile(rest[1], gz);
-  const ratio = raw.length ? ((1 - gz.length / raw.length) * 100).toFixed(1) : '0.0';
-  console.log(`Compressed ${rest[0]} -> ${rest[1]} (${gz.length} bytes, saved ${ratio}%)`);
+  const delta = !raw.length
+    ? 'saved 0.0%'
+    : gz.length <= raw.length
+      ? `saved ${((1 - gz.length / raw.length) * 100).toFixed(1)}%`
+      : `grew +${(((gz.length / raw.length) - 1) * 100).toFixed(1)}%`;
+  console.log(`Compressed ${rest[0]} -> ${rest[1]} (${gz.length} bytes, ${delta})`);
 }
 
 async function cmdGunzip(rt, rest) {
@@ -1006,22 +1095,28 @@ async function cmdGunzip(rt, rest) {
   console.log(`Decompressed ${pos[0]} -> ${pos[1]} (${raw.length} bytes)`);
 }
 
+function hasHelpFlag(args) {
+  for (const a of args) {
+    if (a === '--') return false;
+    if (a === '-h' || a === '--help') return true;
+  }
+  return false;
+}
+
 async function main(rt) {
   const cmd = rt.args[0];
+  const rest = rt.args.slice(1);
   if (!cmd || cmd === '-h' || cmd === '--help') {
     console.log(HELP);
-  } else if (cmd === 'pack') {
-    await cmdPack(rt, rt.args.slice(1));
-  } else if (cmd === 'list') {
-    await cmdList(rt, rt.args.slice(1));
-  } else if (cmd === 'unpack') {
-    await cmdUnpack(rt, rt.args.slice(1));
-  } else if (cmd === 'gzip') {
-    await cmdGzip(rt, rt.args.slice(1));
-  } else if (cmd === 'gunzip') {
-    await cmdGunzip(rt, rt.args.slice(1));
+  } else if (cmd === 'pack' || cmd === 'list' || cmd === 'unpack' || cmd === 'gzip' || cmd === 'gunzip') {
+    if (hasHelpFlag(rest)) { console.log(HELP); return; }
+    if (cmd === 'pack') await cmdPack(rt, rest);
+    else if (cmd === 'list') await cmdList(rt, rest);
+    else if (cmd === 'unpack') await cmdUnpack(rt, rest);
+    else if (cmd === 'gzip') await cmdGzip(rt, rest);
+    else await cmdGunzip(rt, rest);
   } else {
-    throw new Error(`unknown subcommand '${cmd}' (run with --help)`);
+    throw new Error(`unknown subcommand '${cmd}' (run with -h)`);
   }
 }
 

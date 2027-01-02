@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 'use strict';
-// liteshell-toolbox: office.js (self-contained dual-runtime: Minis LiteShell js/node + Node.js 18+)
+// liteshell-toolbox: office.js
+// Self-contained single-file script (Minis LiteShell js/node has no require/import loader).
+// Runs identically under Minis LiteShell (`node <script>`) and Node.js 18+.
 
-// --- src/lib/runtime.js ---
+// === Runtime Shim & Security Helpers (LiteShell js/node + Node.js 18+) ===
 // Shared dual-runtime shim (Minis LiteShell js/node + Node.js 18+) and common security helpers.
 
 const __IS_NODE = typeof process !== 'undefined' && Boolean(process.versions && process.versions.node);
@@ -21,6 +23,7 @@ function createRuntime() {
       isSymlink: st.isSymbolicLink(),
       size: st.size,
       mtimeMs: st.mtimeMs,
+      mode: st.mode & 0o7777,
     });
     return {
       isNode: true,
@@ -72,8 +75,10 @@ function createRuntime() {
           await fh.close();
         }
       },
-      async writeFile(p, data) {
+      async writeFile(p, data, opts = {}) {
         await nfs.writeFile(p, typeof data === 'string' ? te.encode(data) : data);
+        if (opts && opts.mode !== undefined) await nfs.chmod(p, opts.mode);
+        else if (opts && opts.executable) await nfs.chmod(p, 0o755);
       },
       async rm(p) {
         await nfs.rm(p, { force: true });
@@ -127,6 +132,7 @@ function createRuntime() {
       const e = Math.max(s, Math.min(all.length, s + Math.max(0, length)));
       return all.subarray(s, e);
     },
+    // LiteShell MemFS/WebDAV has no POSIX chmod/mode API; executable/mode bits are preserved on Node.js only.
     writeFile: (p, data) => fs.writeFile(p, data),
     rm: (p) => fs.rm(p, { force: true }),
     async readStdinBytes(maxBytes = 16 * 1024 * 1024) {
@@ -190,6 +196,47 @@ async function assertNoSymlinkAncestors(rt, destRoot, rel) {
     if (st && st.isSymlink) {
       throw new Error(`refusing to traverse or overwrite symlink: ${cur}`);
     }
+    if (i < segs.length - 1 && st && !st.isDir) {
+      throw new Error(`parent path exists and is not a directory: ${cur}`);
+    }
+  }
+}
+
+async function precheckExtractionPlan(rt, destRoot, plan, force) {
+  const rootSt = await rt.stat(destRoot);
+  if (rootSt) {
+    if (rootSt.isSymlink) throw new Error(`refusing to extract into symlink destination: ${destRoot}`);
+    if (!rootSt.isDir) throw new Error(`destination exists and is not a directory: ${destRoot}`);
+  }
+  const plannedFiles = new Set();
+  const plannedDirs = new Set();
+  for (const item of plan) {
+    const segs = item.rel.split('/').filter(Boolean);
+    let prefix = '';
+    for (let i = 0; i < segs.length - 1; i++) {
+      prefix = prefix ? `${prefix}/${segs[i]}` : segs[i];
+      if (plannedFiles.has(prefix)) throw new Error(`archive file/directory path conflict: '${prefix}'`);
+      plannedDirs.add(prefix);
+    }
+    if (item.isDir) {
+      if (plannedFiles.has(item.rel)) throw new Error(`archive file/directory path conflict: '${item.rel}'`);
+      plannedDirs.add(item.rel);
+    } else {
+      if (plannedFiles.has(item.rel)) throw new Error(`duplicate archive entry target: '${item.rel}'`);
+      if (plannedDirs.has(item.rel)) throw new Error(`archive file/directory path conflict: '${item.rel}'`);
+      plannedFiles.add(item.rel);
+    }
+  }
+  for (const item of plan) {
+    await assertNoSymlinkAncestors(rt, destRoot, item.rel);
+    const existing = await rt.stat(item.target);
+    if (item.isDir) {
+      if (existing && !existing.isDir) throw new Error(`cannot overwrite file with directory: ${item.target}`);
+    } else if (existing) {
+      if (existing.isSymlink) throw new Error(`refusing to overwrite symlink: ${item.target}`);
+      if (existing.isDir) throw new Error(`cannot overwrite directory with file: ${item.target}`);
+      if (!force) throw new Error(`file exists (use -f to overwrite): ${item.target}`);
+    }
   }
 }
 
@@ -214,7 +261,7 @@ function runCli(mainFn, toolName) {
   return p;
 }
 
-// --- src/lib/deflate.js ---
+// === CRC-32, RFC 1951 Deflate/Inflate & RFC 1952 GZIP ===
 // Pure-JS CRC-32 (IEEE 802.3), RFC 1951 Deflate/Inflate, and RFC 1952 GZIP.
 
 const CRC_TABLE = new Uint32Array(256);
@@ -432,15 +479,47 @@ async function inflateRaw(src, maxOut, sleepFn) {
   return data;
 }
 
-async function deflateRaw(src, sleepFn) {
+function deflateStoredBlocks(src) {
   const n = src.length;
-  if (n < 16) {
-    const out = new Uint8Array(5 + n);
-    out[0] = 1;
-    out[1] = n & 0xff; out[2] = (n >>> 8) & 0xff;
-    out[3] = (~n) & 0xff; out[4] = ((~n) >>> 8) & 0xff;
-    out.set(src, 5);
-    return out;
+  const maxBlock = 65535;
+  const blocks = Math.max(1, Math.ceil(n / maxBlock));
+  const out = new Uint8Array(n + blocks * 5);
+  let inPos = 0, outPos = 0;
+  for (let b = 0; b < blocks; b++) {
+    const len = Math.min(maxBlock, n - inPos);
+    const isFinal = b === blocks - 1 ? 1 : 0;
+    out[outPos++] = isFinal; // BFINAL | BTYPE=00 (stored)
+    out[outPos++] = len & 0xff;
+    out[outPos++] = (len >>> 8) & 0xff;
+    out[outPos++] = (~len) & 0xff;
+    out[outPos++] = ((~len) >>> 8) & 0xff;
+    if (len > 0) {
+      out.set(src.subarray(inPos, inPos + len), outPos);
+      inPos += len;
+      outPos += len;
+    }
+  }
+  return out;
+}
+
+async function deflateRaw(src, sleepFn, _isProbe = false) {
+  const n = src.length;
+  if (n < 16) return deflateStoredBlocks(src);
+
+  // Fast incompressibility probe for large buffers (> 64 KB):
+  // If both head (32 KB) and mid (16 KB) slices fail to shrink by >= 2%,
+  // emit valid RFC 1951 stored blocks in milliseconds instead of scanning millions of high-entropy bytes.
+  if (!_isProbe && n > 65536) {
+    const headSample = src.subarray(0, 32768);
+    const headDef = await deflateRaw(headSample, sleepFn, true);
+    if (headDef.length >= headSample.length * 0.98) {
+      const midOff = Math.floor((n - 16384) / 2);
+      const midSample = src.subarray(midOff, midOff + 16384);
+      const midDef = await deflateRaw(midSample, sleepFn, true);
+      if (midDef.length >= midSample.length * 0.98) {
+        return deflateStoredBlocks(src);
+      }
+    }
   }
 
   let out = new Uint8Array(Math.max(256, n + (n >> 3) + 64));
@@ -591,7 +670,7 @@ async function gzipDecompress(src, maxOut, sleepFn) {
   return merged;
 }
 
-// --- src/lib/zip-core.js ---
+// === ZIP Container Core ===
 // Shared ZIP container parser and writer (Store + Deflate, strict safety checks).
 
 
@@ -656,7 +735,8 @@ function parseZipCentralDirectory(buf, maxEntries = 10000) {
     const isSymlink = modeType === 0o120000;
     const isUnixDir = modeType === 0o040000;
     const isSpecial = modeType !== 0 && modeType !== 0o100000 && modeType !== 0o040000;
-    entries.push({ name, flags, method, crc, compSize, uncompSize, lfhOff, isSymlink, isUnixDir, isSpecial });
+    const isExec = (verMade >>> 8) === 3 && !isSymlink && !isUnixDir && !isSpecial && Boolean(unixMode & 0o111);
+    entries.push({ name, flags, method, crc, compSize, uncompSize, lfhOff, isSymlink, isUnixDir, isSpecial, isExec });
     p += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
@@ -747,7 +827,8 @@ async function buildZipArchive(records, forceStore, sleepFn) {
     cv.setUint32(20, comp.length, true);
     cv.setUint32(24, raw.length, true);
     cv.setUint16(28, nameBytes.length, true);
-    cv.setUint32(38, rec.isDir ? (((0o040755 << 16) | 0x10) >>> 0) : ((0o100644 << 16) >>> 0), true);
+    const fileMode = rec.isExec ? 0o100755 : 0o100644;
+    cv.setUint32(38, rec.isDir ? (((0o040755 << 16) | 0x10) >>> 0) : ((fileMode << 16) >>> 0), true);
     cv.setUint32(42, offset, true);
     cd.set(nameBytes, 46);
 
@@ -776,7 +857,7 @@ async function buildZipArchive(records, forceStore, sleepFn) {
   return { archive, count: cdParts.length, totalRaw, totalComp };
 }
 
-// --- src/lib/xml.js ---
+// === Safe Zero-DTD XML Parser ===
 // Lightweight, safe XML parser (no DTD/ENTITY expansion -> immune to XXE & Billion Laughs).
 
 const XML_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
@@ -806,6 +887,7 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
   const n = src.length;
 
   while (i < n) {
+    const prevI = i;
     const lt = src.indexOf('<', i);
     if (lt < 0) {
       const tail = decodeXmlEntities(src.slice(i));
@@ -834,7 +916,6 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
       continue;
     }
     if (src.startsWith('<!', lt)) {
-      // Skip DOCTYPE / declarations safely without expanding any entities
       let p = lt + 2, depth = 1;
       while (p < n && depth > 0) {
         const ch = src[p++];
@@ -845,7 +926,6 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
       continue;
     }
 
-    // Parse opening or closing tag
     let p = lt + 1;
     const isClose = src[p] === '/';
     if (isClose) p++;
@@ -869,10 +949,12 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
     const attrs = Object.create(null);
     let selfClose = false;
     while (p < n) {
+      const prevP = p;
       while (p < n && /\s/.test(src[p])) p++;
       if (p >= n) break;
       if (src[p] === '>') { p++; break; }
       if (src[p] === '/' && src[p + 1] === '>') { selfClose = true; p += 2; break; }
+      if (src[p] === '/') { p++; continue; }
       const kStart = p;
       while (p < n && !/[\s=/>]/.test(src[p])) p++;
       const k = src.slice(kStart, p);
@@ -890,7 +972,7 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
           else { v = src.slice(vStart, vEnd); p = vEnd + 1; }
         } else {
           const vStart = p;
-          while (p < n && !/[\s/>]/.test(src[p])) p++;
+          while (p < n && !/[\s>]/.test(src[p])) p++;
           v = src.slice(vStart, p);
         }
       }
@@ -900,8 +982,9 @@ function parseXml(src, maxDepth = 128, maxNodes = 250000) {
         const lk = localTagName(k);
         if (lk !== k && !(lk in attrs)) attrs[lk] = dec;
       }
+      if (p <= prevP) p++;
     }
-    i = p;
+    i = p > prevI ? p : prevI + 1;
 
     if (!rawName) continue;
     if (++nodeCount > maxNodes) throw new Error(`XML exceeds ${maxNodes} node safety limit`);
@@ -944,7 +1027,7 @@ function xmlText(node) {
   return out;
 }
 
-// --- src/tools/office.js ---
+// === CLI Implementation (office.js) ===
 // LiteShell Toolbox: office.js (offline .docx / .xlsx / .pptx / .epub extractor)
 
 
@@ -954,7 +1037,8 @@ const DEFAULT_MAX_MB = 16;
 const HELP = [
   'Usage:',
   '  node office.js info [--max-mb N] <file.docx|xlsx|pptx|epub>',
-  '  node office.js extract [--sheet NAME|INDEX] [--format md|csv|json] [--max-mb N] <file>',
+  '  node office.js extract [--format md|json|csv] [--sheet NAME|INDEX] [--max-mb N] <file>',
+  'Notes: --format json works for all formats; --format csv and --sheet apply to .xlsx only.',
 ].join('\n');
 
 function createZipReader(buf, maxBytes, sleepFn) {
@@ -995,9 +1079,17 @@ function mdEscapeCell(s) {
   return String(s ?? '').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim();
 }
 
+function maxRowLen(rows, minVal = 0) {
+  let m = minVal;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].length > m) m = rows[i].length;
+  }
+  return m;
+}
+
 function formatMdTable(rows) {
   if (!rows.length) return '';
-  const cols = Math.max(...rows.map((r) => r.length), 1);
+  const cols = maxRowLen(rows, 1);
   const norm = rows.map((r) => Array.from({ length: cols }, (_, i) => mdEscapeCell(r[i] ?? '')));
   const lines = [
     '| ' + norm[0].join(' | ') + ' |',
@@ -1015,17 +1107,44 @@ function formatCsv(rows) {
   return rows.map((r) => r.map(esc).join(',')).join('\n');
 }
 
+function dedupHeaders(headerRow, width) {
+  const baseNames = Array.from({ length: width }, (_, i) => {
+    const raw = String(headerRow[i] ?? '').trim() || `col_${i + 1}`;
+    if (raw === '__proto__' || raw === 'constructor' || raw === 'prototype') {
+      return `col_${raw}`;
+    }
+    return raw;
+  });
+  const counts = Object.create(null);
+  const used = new Set();
+  const out = [];
+  for (let i = 0; i < baseNames.length; i++) {
+    const base = baseNames[i];
+    if (!used.has(base)) {
+      used.add(base);
+      counts[base] = 1;
+      out.push(base);
+    } else {
+      let n = (counts[base] || 1) + 1;
+      while (used.has(`${base}_${n}`)) n++;
+      counts[base] = n;
+      const candidate = `${base}_${n}`;
+      used.add(candidate);
+      out.push(candidate);
+    }
+  }
+  return out;
+}
+
 function formatRowsJson(rows) {
   if (!rows.length) return '[]';
-  const headers = rows[0].map((h, i) => (String(h || '').trim() || `col_${i + 1}`));
+  const width = maxRowLen(rows, 0);
+  const headers = dedupHeaders(rows[0], width);
   const out = [];
   for (let r = 1; r < rows.length; r++) {
     const obj = Object.create(null);
     for (let c = 0; c < headers.length; c++) {
-      const k = headers[c];
-      if (k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
-        obj[k] = rows[r][c] ?? '';
-      }
+      obj[headers[c]] = rows[r][c] === undefined ? '' : rows[r][c];
     }
     out.push(obj);
   }
@@ -1036,8 +1155,8 @@ function formatRowsJson(rows) {
 function extractDocxParagraphText(pNode) {
   let out = '';
   const walk = (n) => {
-    if (!n) return;
-    if (!n.tag) return;
+    if (!n || !n.tag) return;
+    if (n.local === 'del' || n.local === 'delText' || n.local === 'instrText' || n.local === 'moveFrom') return;
     if (n.local === 't') { out += xmlText(n); return; }
     if (n.local === 'tab') { out += '\t'; return; }
     if (n.local === 'br' || n.local === 'cr') { out += '\n'; return; }
@@ -1047,42 +1166,91 @@ function extractDocxParagraphText(pNode) {
   return out;
 }
 
-async function extractDocx(zr) {
+function extractDocxParagraphBlock(pNode) {
+  const txt = extractDocxParagraphText(pNode).trim();
+  if (!txt) return null;
+  const pPr = xmlFindFirst(pNode, 'pPr');
+  const pStyle = pPr ? xmlFindFirst(pPr, 'pStyle') : null;
+  const styleVal = (pStyle && pStyle.attrs.val) ? pStyle.attrs.val : '';
+  const hMatch = /^Heading([1-6])$/i.exec(styleVal) || /^([1-6])$/.exec(styleVal);
+  if (hMatch) return { type: 'heading', level: Number(hMatch[1]), text: txt };
+  if (pPr && xmlFindFirst(pPr, 'numPr')) return { type: 'list', text: txt };
+  return { type: 'paragraph', text: txt };
+}
+
+const DOCX_TRANSPARENT = new Set(['sdt', 'sdtContent', 'customXml', 'smartTag', 'ins', 'moveTo']);
+
+function collectDocxDirect(container, targetLocal, out = []) {
+  for (const ch of container.children || []) {
+    if (!ch.tag) continue;
+    if (ch.local === targetLocal) {
+      out.push(ch);
+    } else if (DOCX_TRANSPARENT.has(ch.local)) {
+      collectDocxDirect(ch, targetLocal, out);
+    }
+  }
+  return out;
+}
+
+function extractDocxCellContent(tcNode) {
+  const parts = [];
+  const walk = (n) => {
+    for (const ch of n.children || []) {
+      if (!ch.tag) continue;
+      if (ch.local === 'p') {
+        const t = extractDocxParagraphText(ch).trim();
+        if (t) parts.push(t);
+      } else if (ch.local === 'tbl') {
+        const nestedRows = [];
+        for (const tr of collectDocxDirect(ch, 'tr')) {
+          const cells = collectDocxDirect(tr, 'tc').map(extractDocxCellContent).filter(Boolean);
+          if (cells.length) nestedRows.push(cells.join(' / '));
+        }
+        if (nestedRows.length) parts.push(nestedRows.join('; '));
+      } else if (DOCX_TRANSPARENT.has(ch.local)) {
+        walk(ch);
+      }
+    }
+  };
+  walk(tcNode);
+  return parts.join(' ');
+}
+
+function walkDocxBlocks(container, blocks) {
+  for (const ch of container.children || []) {
+    if (!ch.tag) continue;
+    if (ch.local === 'p') {
+      const blk = extractDocxParagraphBlock(ch);
+      if (blk) blocks.push(blk);
+    } else if (ch.local === 'tbl') {
+      const rows = [];
+      for (const tr of collectDocxDirect(ch, 'tr')) {
+        const tcs = collectDocxDirect(tr, 'tc');
+        if (tcs.length) rows.push(tcs.map(extractDocxCellContent));
+      }
+      if (rows.length) blocks.push({ type: 'table', rows });
+    } else if (DOCX_TRANSPARENT.has(ch.local)) {
+      walkDocxBlocks(ch, blocks);
+    }
+  }
+}
+
+async function extractDocx(zr, format) {
   const docXml = await zr.readText('word/document.xml');
   const root = parseXml(docXml);
   const body = xmlFindFirst(root, 'body') || root;
   const blocks = [];
-
-  for (const ch of body.children) {
-    if (!ch.tag) continue;
-    if (ch.local === 'p') {
-      const txt = extractDocxParagraphText(ch).trim();
-      if (!txt) continue;
-      const pPr = xmlFindFirst(ch, 'pPr');
-      const pStyle = pPr ? xmlFindFirst(pPr, 'pStyle') : null;
-      const styleVal = (pStyle && pStyle.attrs.val) ? pStyle.attrs.val : '';
-      const hMatch = /^Heading([1-6])$/i.exec(styleVal) || /^([1-6])$/.exec(styleVal);
-      if (hMatch) {
-        blocks.push(`${'#'.repeat(Number(hMatch[1]))} ${txt}`);
-      } else if (pPr && xmlFindFirst(pPr, 'numPr')) {
-        blocks.push(`- ${txt}`);
-      } else {
-        blocks.push(txt);
-      }
-    } else if (ch.local === 'tbl') {
-      const rows = [];
-      for (const tr of xmlFindAll(ch, 'tr')) {
-        const row = [];
-        for (const tc of (tr.children || []).filter((c) => c.local === 'tc')) {
-          const ps = (tc.children || []).filter((c) => c.local === 'p').map(extractDocxParagraphText).filter(Boolean);
-          row.push(ps.join(' '));
-        }
-        if (row.length) rows.push(row);
-      }
-      if (rows.length) blocks.push(formatMdTable(rows));
-    }
+  walkDocxBlocks(body, blocks);
+  if (format === 'json') {
+    const tables = blocks.filter((b) => b.type === 'table').map((b) => b.rows);
+    return JSON.stringify({ type: 'docx', blocks, tables }, null, 2);
   }
-  return blocks.join('\n\n');
+  return blocks.map((b) => {
+    if (b.type === 'heading') return `${'#'.repeat(b.level)} ${b.text}`;
+    if (b.type === 'list') return `- ${b.text}`;
+    if (b.type === 'table') return formatMdTable(b.rows);
+    return b.text;
+  }).join('\n\n');
 }
 
 // ---- XLSX ----
@@ -1109,9 +1277,91 @@ function normalizeZipRelPath(baseDir, target) {
   return stack.join('/');
 }
 
-async function listXlsxSheets(zr) {
+const BUILTIN_DATE_NUMFMT_IDS = new Set([
+  14, 15, 16, 17, 22,
+  27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+  50, 51, 52, 53, 54, 55, 56, 57, 58,
+]);
+const BUILTIN_TIME_NUMFMT_IDS = new Set([18, 19, 20, 21]);
+const BUILTIN_DURATION_NUMFMT_IDS = new Set([45, 46, 47]);
+
+function classifyDateFormatCode(code) {
+  if (!code) return null;
+  const noQuotes = code
+    .replace(/"[^"]*"/g, '')
+    .replace(/\\./g, '');
+  const hasElapsedBracket = /\[(?:h+|m+|s+)\]/i.test(noQuotes);
+  const cleaned = noQuotes.replace(/\[[^\]]*\]/g, '');
+  if (/[#0?%]/.test(cleaned.replace(/s\.0+/gi, ''))) return null;
+  if (hasElapsedBracket) return 'duration';
+  if (/[yd]/i.test(cleaned)) return 'date';
+  if (/[hs]/i.test(cleaned)) return 'time';
+  if (/m/i.test(cleaned)) return 'date';
+  return null;
+}
+
+function formatExcelDuration(serial) {
+  const sign = serial < 0 ? '-' : '';
+  const totalSec = Math.round(Math.abs(serial) * 86400);
+  const hh = String(Math.floor(totalSec / 3600)).padStart(2, '0');
+  const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+  const ss = String(totalSec % 60).padStart(2, '0');
+  return `${sign}${hh}:${mm}:${ss}`;
+}
+
+function formatExcelClockTime(serial) {
+  const totalSec = Math.round(serial * 86400);
+  const hh = String(Math.floor(totalSec / 3600) % 24).padStart(2, '0');
+  const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+  const ss = String(totalSec % 60).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+function excelSerialToIso(serial, date1904) {
+  if (serial >= 0 && serial < 1) return formatExcelClockTime(serial);
+  const whole = Math.floor(serial);
+  const frac = serial - whole;
+  const ms = date1904
+    ? Date.UTC(1904, 0, 1) + Math.round(serial * 86400000)
+    : Date.UTC(1899, 11, 31) + Math.round((serial > 59 ? serial - 1 : serial) * 86400000);
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return serial;
+  const iso = d.toISOString();
+  // Excel dates are timezone-less wall-clock values — omit trailing 'Z' so they are not misread as UTC
+  return Math.abs(frac) < 1e-9 ? iso.slice(0, 10) : iso.slice(0, 19);
+}
+
+async function loadXlsxDateStyles(zr) {
+  const styleKinds = new Map();
+  const stylesXml = await zr.readText('xl/styles.xml');
+  if (!stylesXml) return styleKinds;
+  const doc = parseXml(stylesXml);
+  const customFmts = new Map();
+  for (const nf of xmlFindAll(doc, 'numFmt')) {
+    const id = parseInt(nf.attrs.numFmtId, 10);
+    if (Number.isFinite(id) && nf.attrs.formatCode) customFmts.set(id, nf.attrs.formatCode);
+  }
+  const cellXfs = xmlFindFirst(doc, 'cellXfs');
+  if (!cellXfs) return styleKinds;
+  let xfIdx = 0;
+  for (const xf of (cellXfs.children || []).filter((c) => c.local === 'xf')) {
+    const fmtId = parseInt(xf.attrs.numFmtId, 10);
+    let kind = null;
+    if (BUILTIN_DURATION_NUMFMT_IDS.has(fmtId)) kind = 'duration';
+    else if (BUILTIN_TIME_NUMFMT_IDS.has(fmtId)) kind = 'time';
+    else if (BUILTIN_DATE_NUMFMT_IDS.has(fmtId)) kind = 'date';
+    else kind = classifyDateFormatCode(customFmts.get(fmtId));
+    if (kind) styleKinds.set(xfIdx, kind);
+    xfIdx++;
+  }
+  return styleKinds;
+}
+
+async function listXlsxWorkbookMeta(zr) {
   const wbXml = await zr.readText('xl/workbook.xml');
   const wb = parseXml(wbXml);
+  const wbPr = xmlFindFirst(wb, 'workbookPr');
+  const date1904 = Boolean(wbPr && (wbPr.attrs.date1904 === '1' || wbPr.attrs.date1904 === 'true'));
   const relsXml = await zr.readText('xl/_rels/workbook.xml.rels');
   const relMap = new Map();
   if (relsXml) {
@@ -1128,11 +1378,12 @@ async function listXlsxSheets(zr) {
     const path = relMap.get(rid) || `xl/worksheets/sheet${idx}.xml`;
     sheets.push({ index: idx++, name: s.attrs.name || `Sheet${idx - 1}`, path });
   }
-  return sheets;
+  return { sheets, date1904 };
 }
 
 async function extractXlsx(zr, sheetSel, format) {
-  const sheets = await listXlsxSheets(zr);
+  const { sheets, date1904 } = await listXlsxWorkbookMeta(zr);
+  const dateStyles = await loadXlsxDateStyles(zr);
   const sharedStrings = [];
   const ssXml = await zr.readText('xl/sharedStrings.xml');
   if (ssXml) {
@@ -1163,6 +1414,7 @@ async function extractXlsx(zr, sheetSel, format) {
         const targetCol = col >= 0 ? col : nextCol;
         while (cells.length < targetCol) cells.push('');
         const t = c.attrs.t || '';
+        const sIdx = c.attrs.s !== undefined ? parseInt(c.attrs.s, 10) : -1;
         let val = '';
         if (t === 's') {
           const idx = parseInt(xmlText(xmlFindFirst(c, 'v')), 10);
@@ -1170,9 +1422,32 @@ async function extractXlsx(zr, sheetSel, format) {
         } else if (t === 'inlineStr') {
           val = xmlFindAll(c, 't').map(xmlText).join('');
         } else if (t === 'b') {
-          val = xmlText(xmlFindFirst(c, 'v')) === '1' ? 'true' : 'false';
-        } else {
+          val = xmlText(xmlFindFirst(c, 'v')) === '1';
+        } else if (t === 'str' || t === 'e') {
           val = xmlText(xmlFindFirst(c, 'v'));
+        } else {
+          // Numeric (or date/time/duration-formatted numeric) cell
+          const rawV = xmlText(xmlFindFirst(c, 'v')).trim();
+          if (rawV !== '') {
+            const num = Number(rawV);
+            if (Number.isFinite(num)) {
+              const styleKind = dateStyles.get(sIdx);
+              if (styleKind === 'duration') {
+                val = formatExcelDuration(num);
+              } else if (styleKind === 'time') {
+                val = (num >= 0 && num < 1) ? formatExcelClockTime(num) : num;
+              } else if (styleKind === 'date' && num >= 0) {
+                val = excelSerialToIso(num, date1904);
+              } else if (/^[+-]?\d+$/.test(rawV) && !Number.isSafeInteger(num)) {
+                // Preserve integers exceeding IEEE-754 MAX_SAFE_INTEGER as exact strings
+                val = rawV;
+              } else {
+                val = num;
+              }
+            } else {
+              val = rawV;
+            }
+          }
         }
         cells[targetCol] = val;
         nextCol = targetCol + 1;
@@ -1209,27 +1484,47 @@ function numericPathSort(a, b) {
   return na - nb || a.localeCompare(b);
 }
 
-async function extractPptx(zr) {
-  const slides = zr.list('ppt/slides/slide').filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p)).sort(numericPathSort);
-  const parts = [];
-  for (let i = 0; i < slides.length; i++) {
-    const sXml = await zr.readText(slides[i]);
+async function resolvePptxNotesPath(zr, slidePath) {
+  const slideFile = slidePath.slice(slidePath.lastIndexOf('/') + 1);
+  const relsPath = `ppt/slides/_rels/${slideFile}.rels`;
+  const relsXml = await zr.readText(relsPath);
+  if (relsXml) {
+    for (const rel of xmlFindAll(parseXml(relsXml), 'Relationship')) {
+      const type = (rel.attrs.Type || '').toLowerCase();
+      const target = rel.attrs.Target || '';
+      if (target && (type.endsWith('/notesslide') || /(?:^|\/)notesslides\//i.test(target))) {
+        return normalizeZipRelPath('ppt/slides', target);
+      }
+    }
+    return null;
+  }
+  // Fallback for minimal synthetic decks lacking ppt/slides/_rels/*.rels
+  const m = /(\d+)\.xml$/i.exec(slideFile);
+  return m ? `ppt/notesSlides/notesSlide${m[1]}.xml` : null;
+}
+
+async function extractPptx(zr, format) {
+  const slidePaths = zr.list('ppt/slides/slide').filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p)).sort(numericPathSort);
+  const slides = [];
+  for (let i = 0; i < slidePaths.length; i++) {
+    const sXml = await zr.readText(slidePaths[i]);
     const doc = parseXml(sXml);
     const lines = [];
     for (const p of xmlFindAll(doc, 'p')) {
       const txt = xmlFindAll(p, 't').map(xmlText).join('').trim();
       if (txt) lines.push(txt);
     }
-    const notePath = `ppt/notesSlides/notesSlide${i + 1}.xml`;
+    const notePath = await resolvePptxNotesPath(zr, slidePaths[i]);
     let notes = '';
-    if (zr.has(notePath)) {
+    if (notePath && zr.has(notePath)) {
       const nDoc = parseXml(await zr.readText(notePath));
       const nLines = xmlFindAll(nDoc, 'p').map((p) => xmlFindAll(p, 't').map(xmlText).join('').trim()).filter(Boolean);
-      if (nLines.length) notes = `\n\n> Notes: ${nLines.join(' ')}`;
+      if (nLines.length) notes = nLines.join(' ');
     }
-    parts.push(`## Slide ${i + 1}\n\n${lines.join('\n')}${notes}`);
+    slides.push({ slide: i + 1, lines, notes });
   }
-  return parts.join('\n\n');
+  if (format === 'json') return JSON.stringify({ type: 'pptx', slides }, null, 2);
+  return slides.map((s) => `## Slide ${s.slide}\n\n${s.lines.join('\n')}${s.notes ? `\n\n> Notes: ${s.notes}` : ''}`).join('\n\n');
 }
 
 // ---- EPUB ----
@@ -1238,8 +1533,7 @@ function stripXhtmlToText(xhtml) {
   const body = xmlFindFirst(doc, 'body') || doc;
   const blocks = [];
   const walk = (n) => {
-    if (!n) return;
-    if (!n.tag) return;
+    if (!n || !n.tag) return;
     const loc = n.local.toLowerCase();
     if (loc === 'script' || loc === 'style') return;
     if (/^h[1-6]$/.test(loc)) {
@@ -1280,37 +1574,52 @@ async function listEpubChapters(zr) {
   return { title: titleNode ? xmlText(titleNode).trim() : '', chapters };
 }
 
-async function extractEpub(zr) {
+async function extractEpub(zr, format) {
   const { title, chapters } = await listEpubChapters(zr);
-  const out = [];
-  if (title) out.push(`# ${title}`);
-  for (const chPath of chapters) {
+  const items = [];
+  for (let idx = 0; idx < chapters.length; idx++) {
+    const chPath = chapters[idx];
     const xhtml = await zr.readText(chPath);
     if (!xhtml) continue;
-    const txt = stripXhtmlToText(xhtml);
-    if (txt) out.push(txt);
+    const text = stripXhtmlToText(xhtml);
+    if (text) items.push({ index: items.length + 1, path: chPath, text });
   }
+  if (format === 'json') return JSON.stringify({ type: 'epub', title, chapters: items }, null, 2);
+  const out = [];
+  if (title) out.push(`# ${title}`);
+  for (const item of items) out.push(item.text);
   return out.join('\n\n');
 }
 
 async function main(rt) {
   const cmd = rt.args[0];
   if (!cmd || cmd === '-h' || cmd === '--help') { console.log(HELP); return; }
-  if (cmd !== 'info' && cmd !== 'extract') throw new Error(`unknown subcommand '${cmd}' (run with --help)`);
+  if (cmd !== 'info' && cmd !== 'extract') throw new Error(`unknown subcommand '${cmd}' (run with -h)`);
 
-  let maxMb = DEFAULT_MAX_MB, sheetSel = null, format = 'md';
+  let maxMb = DEFAULT_MAX_MB, sheetSel = null, format = 'md', formatSet = false;
   const pos = [];
+  let endOpts = false;
   for (let i = 1; i < rt.args.length; i++) {
     const a = rt.args[i];
-    if (a === '--max-mb') maxMb = parseLimitMb(rt.args[++i], DEFAULT_MAX_MB, 64);
-    else if (a === '--sheet') sheetSel = rt.args[++i] ?? '';
-    else if (a === '--format') format = (rt.args[++i] || '').toLowerCase();
-    else if (a.startsWith('-')) throw new Error(`unsupported option '${a}'`);
+    if (!endOpts && a === '--') { endOpts = true; continue; }
+    if (!endOpts && (a === '-h' || a === '--help')) { console.log(HELP); return; }
+    if (!endOpts && a === '--max-mb') maxMb = parseLimitMb(rt.args[++i], DEFAULT_MAX_MB, 64);
+    else if (!endOpts && a === '--sheet') {
+      if (i + 1 >= rt.args.length) throw new Error('--sheet requires a sheet name or 1-based index');
+      sheetSel = rt.args[++i];
+    } else if (!endOpts && a === '--format') {
+      if (i + 1 >= rt.args.length) throw new Error('--format requires md, json, or csv');
+      format = rt.args[++i].toLowerCase();
+      formatSet = true;
+    } else if (!endOpts && a.startsWith('-')) throw new Error(`unsupported option '${a}' (run with -h)`);
     else pos.push(a);
   }
   if (pos.length !== 1) throw new Error(HELP);
   if (format !== 'md' && format !== 'csv' && format !== 'json') {
-    throw new Error(`unsupported --format '${format}' (use md, csv, or json)`);
+    throw new Error(`unsupported --format '${format}' (use md, json, or csv)`);
+  }
+  if (cmd === 'info' && (formatSet || sheetSel !== null)) {
+    throw new Error("'--format' and '--sheet' are only valid with 'extract'");
   }
 
   const buf = await rt.readFile(pos[0]);
@@ -1319,7 +1628,7 @@ async function main(rt) {
 
   if (cmd === 'info') {
     const info = { file: pos[0], type, entries: zr.entries.length };
-    if (type === 'xlsx') info.sheets = (await listXlsxSheets(zr)).map((s) => s.name);
+    if (type === 'xlsx') info.sheets = (await listXlsxWorkbookMeta(zr)).sheets.map((s) => s.name);
     if (type === 'pptx') info.slides = zr.list('ppt/slides/slide').filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p)).length;
     if (type === 'epub') {
       const ep = await listEpubChapters(zr);
@@ -1330,11 +1639,16 @@ async function main(rt) {
     return;
   }
 
+  if (type !== 'xlsx') {
+    if (sheetSel !== null) throw new Error(`'--sheet' is only supported for .xlsx files (got .${type})`);
+    if (format === 'csv') throw new Error(`'--format csv' is only supported for .xlsx files (got .${type}; use md or json)`);
+  }
+
   let output = '';
-  if (type === 'docx') output = await extractDocx(zr);
+  if (type === 'docx') output = await extractDocx(zr, format);
   else if (type === 'xlsx') output = await extractXlsx(zr, sheetSel, format);
-  else if (type === 'pptx') output = await extractPptx(zr);
-  else if (type === 'epub') output = await extractEpub(zr);
+  else if (type === 'pptx') output = await extractPptx(zr, format);
+  else if (type === 'epub') output = await extractEpub(zr, format);
   console.log(output);
 }
 

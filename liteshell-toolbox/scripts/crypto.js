@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 'use strict';
-// liteshell-toolbox: crypto.js (self-contained dual-runtime: Minis LiteShell js/node + Node.js 18+)
+// liteshell-toolbox: crypto.js
+// Self-contained single-file script (Minis LiteShell js/node has no require/import loader).
+// Runs identically under Minis LiteShell (`node <script>`) and Node.js 18+.
 
-// --- src/lib/runtime.js ---
+// === Runtime Shim & Security Helpers (LiteShell js/node + Node.js 18+) ===
 // Shared dual-runtime shim (Minis LiteShell js/node + Node.js 18+) and common security helpers.
 
 const __IS_NODE = typeof process !== 'undefined' && Boolean(process.versions && process.versions.node);
@@ -21,6 +23,7 @@ function createRuntime() {
       isSymlink: st.isSymbolicLink(),
       size: st.size,
       mtimeMs: st.mtimeMs,
+      mode: st.mode & 0o7777,
     });
     return {
       isNode: true,
@@ -72,8 +75,10 @@ function createRuntime() {
           await fh.close();
         }
       },
-      async writeFile(p, data) {
+      async writeFile(p, data, opts = {}) {
         await nfs.writeFile(p, typeof data === 'string' ? te.encode(data) : data);
+        if (opts && opts.mode !== undefined) await nfs.chmod(p, opts.mode);
+        else if (opts && opts.executable) await nfs.chmod(p, 0o755);
       },
       async rm(p) {
         await nfs.rm(p, { force: true });
@@ -127,6 +132,7 @@ function createRuntime() {
       const e = Math.max(s, Math.min(all.length, s + Math.max(0, length)));
       return all.subarray(s, e);
     },
+    // LiteShell MemFS/WebDAV has no POSIX chmod/mode API; executable/mode bits are preserved on Node.js only.
     writeFile: (p, data) => fs.writeFile(p, data),
     rm: (p) => fs.rm(p, { force: true }),
     async readStdinBytes(maxBytes = 16 * 1024 * 1024) {
@@ -190,6 +196,47 @@ async function assertNoSymlinkAncestors(rt, destRoot, rel) {
     if (st && st.isSymlink) {
       throw new Error(`refusing to traverse or overwrite symlink: ${cur}`);
     }
+    if (i < segs.length - 1 && st && !st.isDir) {
+      throw new Error(`parent path exists and is not a directory: ${cur}`);
+    }
+  }
+}
+
+async function precheckExtractionPlan(rt, destRoot, plan, force) {
+  const rootSt = await rt.stat(destRoot);
+  if (rootSt) {
+    if (rootSt.isSymlink) throw new Error(`refusing to extract into symlink destination: ${destRoot}`);
+    if (!rootSt.isDir) throw new Error(`destination exists and is not a directory: ${destRoot}`);
+  }
+  const plannedFiles = new Set();
+  const plannedDirs = new Set();
+  for (const item of plan) {
+    const segs = item.rel.split('/').filter(Boolean);
+    let prefix = '';
+    for (let i = 0; i < segs.length - 1; i++) {
+      prefix = prefix ? `${prefix}/${segs[i]}` : segs[i];
+      if (plannedFiles.has(prefix)) throw new Error(`archive file/directory path conflict: '${prefix}'`);
+      plannedDirs.add(prefix);
+    }
+    if (item.isDir) {
+      if (plannedFiles.has(item.rel)) throw new Error(`archive file/directory path conflict: '${item.rel}'`);
+      plannedDirs.add(item.rel);
+    } else {
+      if (plannedFiles.has(item.rel)) throw new Error(`duplicate archive entry target: '${item.rel}'`);
+      if (plannedDirs.has(item.rel)) throw new Error(`archive file/directory path conflict: '${item.rel}'`);
+      plannedFiles.add(item.rel);
+    }
+  }
+  for (const item of plan) {
+    await assertNoSymlinkAncestors(rt, destRoot, item.rel);
+    const existing = await rt.stat(item.target);
+    if (item.isDir) {
+      if (existing && !existing.isDir) throw new Error(`cannot overwrite file with directory: ${item.target}`);
+    } else if (existing) {
+      if (existing.isSymlink) throw new Error(`refusing to overwrite symlink: ${item.target}`);
+      if (existing.isDir) throw new Error(`cannot overwrite directory with file: ${item.target}`);
+      if (!force) throw new Error(`file exists (use -f to overwrite): ${item.target}`);
+    }
   }
 }
 
@@ -214,7 +261,7 @@ function runCli(mainFn, toolName) {
   return p;
 }
 
-// --- src/tools/crypto.js ---
+// === CLI Implementation (crypto.js) ===
 // LiteShell Toolbox: crypto.js (pure-JS hashes, HMAC, offline JWT, URL/Base64URL, hex dump)
 
 const HELP = [
@@ -280,7 +327,7 @@ const MD5_S = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
 const MD5_K = new Uint32Array(64);
 for (let i = 0; i < 64; i++) MD5_K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
 
-function md5Bytes(msg) {
+async function md5Bytes(msg, sleepFn) {
   const bitLen = msg.length * 8;
   const padLen = ((msg.length + 9 + 63) & ~63);
   const buf = new Uint8Array(padLen);
@@ -293,6 +340,7 @@ function md5Bytes(msg) {
   let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
   const M = new Uint32Array(16);
   for (let off = 0; off < padLen; off += 64) {
+    if (sleepFn && (off & 0x3ffff) === 0 && off) await sleepFn(0);
     for (let j = 0; j < 16; j++) M[j] = dv.getUint32(off + j * 4, true);
     let A = a0, B = b0, C = c0, D = d0;
     for (let i = 0; i < 64; i++) {
@@ -317,7 +365,7 @@ function md5Bytes(msg) {
 }
 
 // ---- SHA-1 (FIPS 180-4) ----
-function sha1Bytes(msg) {
+async function sha1Bytes(msg, sleepFn) {
   const bitLen = msg.length * 8;
   const padLen = ((msg.length + 9 + 63) & ~63);
   const buf = new Uint8Array(padLen);
@@ -331,6 +379,7 @@ function sha1Bytes(msg) {
   const W = new Uint32Array(80);
   const rotl = (v, s) => ((v << s) | (v >>> (32 - s))) >>> 0;
   for (let off = 0; off < padLen; off += 64) {
+    if (sleepFn && (off & 0x3ffff) === 0 && off) await sleepFn(0);
     for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4, false);
     for (let i = 16; i < 80; i++) W[i] = rotl(W[i - 3] ^ W[i - 8] ^ W[i - 14] ^ W[i - 16], 1);
     let a = h0, b = h1, c = h2, d = h3, e = h4;
@@ -363,7 +412,7 @@ const SHA256_K = new Uint32Array([
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]);
 
-function sha256Bytes(msg) {
+async function sha256Bytes(msg, sleepFn) {
   const bitLen = msg.length * 8;
   const padLen = ((msg.length + 9 + 63) & ~63);
   const buf = new Uint8Array(padLen);
@@ -377,6 +426,7 @@ function sha256Bytes(msg) {
   const W = new Uint32Array(64);
   const rotr = (v, s) => ((v >>> s) | (v << (32 - s))) >>> 0;
   for (let off = 0; off < padLen; off += 64) {
+    if (sleepFn && (off & 0x3ffff) === 0 && off) await sleepFn(0);
     for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4, false);
     for (let i = 16; i < 64; i++) {
       const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
@@ -427,7 +477,7 @@ const SHA512_K = [
   0x4cc5d4becb3e42b6n, 0x597f299cfc657e2an, 0x5fcb6fab3ad6faecn, 0x6c44198c4a475817n,
 ];
 
-function sha512Bytes(msg) {
+async function sha512Bytes(msg, sleepFn) {
   const bitLen = BigInt(msg.length) * 8n;
   const padLen = ((msg.length + 17 + 127) & ~127);
   const buf = new Uint8Array(padLen);
@@ -444,6 +494,7 @@ function sha512Bytes(msg) {
   const W = new Array(80);
   const rotr = (v, s) => ((v >> s) | ((v << (64n - s)) & MASK64));
   for (let off = 0; off < padLen; off += 128) {
+    if (sleepFn && (off & 0x3ffff) === 0 && off) await sleepFn(0);
     for (let i = 0; i < 16; i++) W[i] = dv.getBigUint64(off + i * 8, false);
     for (let i = 16; i < 80; i++) {
       const s0 = rotr(W[i - 15], 1n) ^ rotr(W[i - 15], 8n) ^ (W[i - 15] >> 7n);
@@ -469,11 +520,11 @@ function sha512Bytes(msg) {
   return out;
 }
 
-function hmacBytes(alg, keyBytes, msgBytes) {
+async function hmacBytes(alg, keyBytes, msgBytes, sleepFn) {
   const hashFn = alg === 'sha256' ? sha256Bytes : alg === 'sha512' ? sha512Bytes : null;
   if (!hashFn) throw new Error(`unsupported hmac algorithm '${alg}' (use sha256 or sha512)`);
   const blockSize = alg === 'sha512' ? 128 : 64;
-  let k = keyBytes.length > blockSize ? hashFn(keyBytes) : keyBytes;
+  let k = keyBytes.length > blockSize ? await hashFn(keyBytes, sleepFn) : keyBytes;
   const padded = new Uint8Array(blockSize);
   padded.set(k);
   const ipad = new Uint8Array(blockSize + msgBytes.length);
@@ -483,8 +534,8 @@ function hmacBytes(alg, keyBytes, msgBytes) {
     opad[i] = padded[i] ^ 0x5c;
   }
   ipad.set(msgBytes, blockSize);
-  opad.set(hashFn(ipad), blockSize);
-  return hashFn(opad);
+  opad.set(await hashFn(ipad, sleepFn), blockSize);
+  return await hashFn(opad, sleepFn);
 }
 
 async function readInputBytes(rt, fileArg) {
@@ -492,17 +543,35 @@ async function readInputBytes(rt, fileArg) {
   return await rt.readFile(fileArg);
 }
 
+const CRYPTO_CMDS = new Set([
+  'hash', 'hmac', 'jwt', 'url-encode', 'url-decode',
+  'b64url-encode', 'b64url-decode', 'hex', 'uuid', 'rand',
+]);
+const CRYPTO_TEXT_CMDS = new Set(['url-encode', 'url-decode', 'b64url-decode']);
+
+function subcmdWantsHelp(cmd, rest) {
+  if (CRYPTO_TEXT_CMDS.has(cmd)) {
+    return rest.length === 1 && (rest[0] === '-h' || rest[0] === '--help');
+  }
+  for (const a of rest) {
+    if (a === '--') return false;
+    if (a === '-h' || a === '--help') return true;
+  }
+  return false;
+}
+
 async function main(rt) {
   const cmd = rt.args[0];
   const rest = rt.args.slice(1);
   if (!cmd || cmd === '-h' || cmd === '--help') { console.log(HELP); return; }
+  if (CRYPTO_CMDS.has(cmd) && subcmdWantsHelp(cmd, rest)) { console.log(HELP); return; }
 
   if (cmd === 'hash') {
     const alg = (rest[0] || '').toLowerCase();
     const fn = alg === 'md5' ? md5Bytes : alg === 'sha1' ? sha1Bytes : alg === 'sha256' ? sha256Bytes : alg === 'sha512' ? sha512Bytes : null;
     if (!fn) throw new Error('usage: crypto.js hash <md5|sha1|sha256|sha512> [file|-]');
     const data = await readInputBytes(rt, rest[1]);
-    console.log(toHex(fn(data)));
+    console.log(toHex(await fn(data, rt.sleep)));
     return;
   }
 
@@ -521,7 +590,7 @@ async function main(rt) {
       fileArg = rest[2];
     }
     const data = await readInputBytes(rt, fileArg);
-    console.log(toHex(hmacBytes(alg, te.encode(keyStr), data)));
+    console.log(toHex(await hmacBytes(alg, te.encode(keyStr), data, rt.sleep)));
     return;
   }
 
@@ -555,7 +624,7 @@ async function main(rt) {
         throw new Error(`refusing to verify unsupported JWT alg '${alg}' (only HS256/HS512 supported)`);
       }
       const sigBytes = fromBase64Url(parts[2]);
-      const expected = hmacBytes(alg === 'HS256' ? 'sha256' : 'sha512', te.encode(secret), te.encode(`${parts[0]}.${parts[1]}`));
+      const expected = await hmacBytes(alg === 'HS256' ? 'sha256' : 'sha512', te.encode(secret), te.encode(`${parts[0]}.${parts[1]}`), rt.sleep);
       const valid = constTimeEqual(sigBytes, expected);
       result.signatureValid = valid;
       if (!valid) {
@@ -626,7 +695,7 @@ async function main(rt) {
     return;
   }
 
-  throw new Error(`unknown subcommand '${cmd}' (run with --help)`);
+  throw new Error(`unknown subcommand '${cmd}' (run with -h)`);
 }
 
 return runCli(main, 'crypto');

@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 'use strict';
-// liteshell-toolbox: html2md.js (self-contained dual-runtime: Minis LiteShell js/node + Node.js 18+)
+// liteshell-toolbox: html2md.js
+// Self-contained single-file script (Minis LiteShell js/node has no require/import loader).
+// Runs identically under Minis LiteShell (`node <script>`) and Node.js 18+.
 
-// --- src/lib/runtime.js ---
+// === Runtime Shim & Security Helpers (LiteShell js/node + Node.js 18+) ===
 // Shared dual-runtime shim (Minis LiteShell js/node + Node.js 18+) and common security helpers.
 
 const __IS_NODE = typeof process !== 'undefined' && Boolean(process.versions && process.versions.node);
@@ -21,6 +23,7 @@ function createRuntime() {
       isSymlink: st.isSymbolicLink(),
       size: st.size,
       mtimeMs: st.mtimeMs,
+      mode: st.mode & 0o7777,
     });
     return {
       isNode: true,
@@ -72,8 +75,10 @@ function createRuntime() {
           await fh.close();
         }
       },
-      async writeFile(p, data) {
+      async writeFile(p, data, opts = {}) {
         await nfs.writeFile(p, typeof data === 'string' ? te.encode(data) : data);
+        if (opts && opts.mode !== undefined) await nfs.chmod(p, opts.mode);
+        else if (opts && opts.executable) await nfs.chmod(p, 0o755);
       },
       async rm(p) {
         await nfs.rm(p, { force: true });
@@ -127,6 +132,7 @@ function createRuntime() {
       const e = Math.max(s, Math.min(all.length, s + Math.max(0, length)));
       return all.subarray(s, e);
     },
+    // LiteShell MemFS/WebDAV has no POSIX chmod/mode API; executable/mode bits are preserved on Node.js only.
     writeFile: (p, data) => fs.writeFile(p, data),
     rm: (p) => fs.rm(p, { force: true }),
     async readStdinBytes(maxBytes = 16 * 1024 * 1024) {
@@ -190,6 +196,47 @@ async function assertNoSymlinkAncestors(rt, destRoot, rel) {
     if (st && st.isSymlink) {
       throw new Error(`refusing to traverse or overwrite symlink: ${cur}`);
     }
+    if (i < segs.length - 1 && st && !st.isDir) {
+      throw new Error(`parent path exists and is not a directory: ${cur}`);
+    }
+  }
+}
+
+async function precheckExtractionPlan(rt, destRoot, plan, force) {
+  const rootSt = await rt.stat(destRoot);
+  if (rootSt) {
+    if (rootSt.isSymlink) throw new Error(`refusing to extract into symlink destination: ${destRoot}`);
+    if (!rootSt.isDir) throw new Error(`destination exists and is not a directory: ${destRoot}`);
+  }
+  const plannedFiles = new Set();
+  const plannedDirs = new Set();
+  for (const item of plan) {
+    const segs = item.rel.split('/').filter(Boolean);
+    let prefix = '';
+    for (let i = 0; i < segs.length - 1; i++) {
+      prefix = prefix ? `${prefix}/${segs[i]}` : segs[i];
+      if (plannedFiles.has(prefix)) throw new Error(`archive file/directory path conflict: '${prefix}'`);
+      plannedDirs.add(prefix);
+    }
+    if (item.isDir) {
+      if (plannedFiles.has(item.rel)) throw new Error(`archive file/directory path conflict: '${item.rel}'`);
+      plannedDirs.add(item.rel);
+    } else {
+      if (plannedFiles.has(item.rel)) throw new Error(`duplicate archive entry target: '${item.rel}'`);
+      if (plannedDirs.has(item.rel)) throw new Error(`archive file/directory path conflict: '${item.rel}'`);
+      plannedFiles.add(item.rel);
+    }
+  }
+  for (const item of plan) {
+    await assertNoSymlinkAncestors(rt, destRoot, item.rel);
+    const existing = await rt.stat(item.target);
+    if (item.isDir) {
+      if (existing && !existing.isDir) throw new Error(`cannot overwrite file with directory: ${item.target}`);
+    } else if (existing) {
+      if (existing.isSymlink) throw new Error(`refusing to overwrite symlink: ${item.target}`);
+      if (existing.isDir) throw new Error(`cannot overwrite directory with file: ${item.target}`);
+      if (!force) throw new Error(`file exists (use -f to overwrite): ${item.target}`);
+    }
   }
 }
 
@@ -214,7 +261,7 @@ function runCli(mainFn, toolName) {
   return p;
 }
 
-// --- src/tools/html2md.js ---
+// === CLI Implementation (html2md.js) ===
 // LiteShell Toolbox: html2md.js (HTML -> clean Markdown, --meta, --links, --tables)
 
 const DEFAULT_MAX_MB = 8;
@@ -264,14 +311,16 @@ function safeUrl(raw, base) {
   return s;
 }
 
-function parseHtml(src) {
+async function parseHtml(src, sleepFn) {
   const root = { tag: '#root', attrs: Object.create(null), children: [] };
   const stack = [root];
   const jsonLd = [];
-  let i = 0;
+  let i = 0, ticks = 0;
   const n = src.length;
 
   while (i < n) {
+    if (sleepFn && (++ticks & 4095) === 0) await sleepFn(0);
+    const prevI = i;
     const lt = src.indexOf('<', i);
     if (lt < 0) {
       stack[stack.length - 1].children.push({ text: decodeHtml(src.slice(i)) });
@@ -310,10 +359,12 @@ function parseHtml(src) {
     const attrs = Object.create(null);
     let selfClose = false;
     while (p < n) {
+      const prevP = p;
       while (p < n && /\s/.test(src[p])) p++;
       if (p >= n) break;
       if (src[p] === '>') { p++; break; }
       if (src[p] === '/' && src[p + 1] === '>') { selfClose = true; p += 2; break; }
+      if (src[p] === '/') { p++; continue; }
       const kStart = p;
       while (p < n && !/[\s=/>]/.test(src[p])) p++;
       const k = src.slice(kStart, p).toLowerCase();
@@ -330,13 +381,14 @@ function parseHtml(src) {
           else { v = src.slice(p, vEnd); p = vEnd + 1; }
         } else {
           const vStart = p;
-          while (p < n && !/[\s/>]/.test(src[p])) p++;
+          while (p < n && !/[\s>]/.test(src[p])) p++;
           v = src.slice(vStart, p);
         }
       }
       if (k && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') attrs[k] = decodeHtml(v);
+      if (p <= prevP) p++;
     }
-    i = p;
+    i = p > prevI ? p : prevI + 1;
     if (!tag) continue;
 
     // Fast-skip raw content tags (<script>, <style>, <svg>, etc.)
@@ -392,7 +444,8 @@ function extractTableRows(tblNode) {
 
 function renderMdTable(rows) {
   if (!rows.length) return '';
-  const cols = Math.max(...rows.map((r) => r.length), 1);
+  let cols = 1;
+  for (let i = 0; i < rows.length; i++) if (rows[i].length > cols) cols = rows[i].length;
   const esc = (s) => String(s || '').replace(/\|/g, '\\|');
   const norm = rows.map((r) => Array.from({ length: cols }, (_, i) => esc(r[i] || '')));
   return [
@@ -504,7 +557,7 @@ async function main(rt) {
     html = rt.td.decode(b);
   }
 
-  const { root, jsonLd } = parseHtml(html);
+  const { root, jsonLd } = await parseHtml(html, rt.sleep);
 
   if (mode === 'meta') {
     const titleNode = collectByTag(root, 'title')[0];

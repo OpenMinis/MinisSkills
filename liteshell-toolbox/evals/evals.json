@@ -12,7 +12,7 @@
           "type": "behavior"
         },
         {
-          "text": "Creates a valid zip archive outside the read-only skill directory",
+          "text": "Creates a valid zip archive outside the skill directory",
           "type": "behavior"
         }
       ]
