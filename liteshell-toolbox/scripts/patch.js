@@ -621,6 +621,9 @@ async function main(rt) {
     }
     if (isCreate && p.newFileMode !== null) {
       const createM = parseGitFileMode(p.newFileMode);
+      if (createM === 0o755 && !rt.isNode) {
+        throw new Error(`git executable new file mode (${p.newFileMode}) is not supported on LiteShell (no POSIX chmod)`);
+      }
       return { mode: rt.isNode ? createM : undefined, executable: createM === 0o755 };
     }
     return { mode: undefined, executable: Boolean(existingSt && existingSt.mode && (existingSt.mode & 0o111)) };

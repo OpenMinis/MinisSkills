@@ -551,17 +551,22 @@ function parseFlow(s, depth) {
 }
 
 // ---- YAML (strict practical config subset: fail-loud on multi-doc, multi-line plain scalars, anchors/tags, duplicate keys) ----
-function yamlStartsBlockScalar(text) {
-  const clean = stripComment(text).trim();
+function yamlBlockBaseIndent(indent, content) {
+  const clean = stripComment(content).trim();
   if (clean.startsWith('- ')) {
-    const after = clean.slice(1).trim();
-    if (/^[|>][+-]?$/.test(after)) return true;
+    const afterDash = content.slice(1);
+    const after = stripComment(afterDash).trim();
+    if (/^[|>][+-]?$/.test(after)) return indent;
     const ci = findKeyColon(after);
-    if (ci >= 0 && /^[|>][+-]?$/.test(after.slice(ci + 1).trim())) return true;
-    return false;
+    if (ci >= 0 && /^[|>][+-]?$/.test(after.slice(ci + 1).trim())) {
+      return indent + 1 + (afterDash.length - afterDash.trimStart().length);
+    }
+    return -1;
   }
+  if (/^[|>][+-]?$/.test(clean)) return indent;
   const ci = findKeyColon(clean);
-  return ci >= 0 && /^[|>][+-]?$/.test(clean.slice(ci + 1).trim());
+  if (ci >= 0 && /^[|>][+-]?$/.test(clean.slice(ci + 1).trim())) return indent;
+  return -1;
 }
 
 function parseYaml(text) {
@@ -588,9 +593,19 @@ function parseYaml(text) {
         throw new Error(`multi-document YAML streams (---) are not supported (line ${idx + 1})`);
       }
       seenDocStart = true;
+      const afterMarker = stripComment(raw.slice(3)).trim();
+      if (afterMarker) {
+        seenContent = true;
+        lines.push({ indent: 0, text: afterMarker, raw: afterMarker, lineNo: idx + 1 });
+        blockBaseIndent = yamlBlockBaseIndent(0, afterMarker);
+      }
       continue;
     }
     if (raw === '...' || /^\.\.\.\s/.test(raw)) {
+      const afterEnd = stripComment(raw.slice(3)).trim();
+      if (afterEnd) {
+        throw new Error(`unexpected content after YAML document end marker '...' (line ${idx + 1})`);
+      }
       seenDocEnd = true;
       continue;
     }
@@ -602,7 +617,7 @@ function parseYaml(text) {
     seenContent = true;
     const content = raw.slice(indent);
     lines.push({ indent, text: content, raw, lineNo: idx + 1 });
-    if (yamlStartsBlockScalar(content)) blockBaseIndent = indent;
+    blockBaseIndent = yamlBlockBaseIndent(indent, content);
   }
   if (!lines.length) return null;
 
@@ -636,7 +651,7 @@ function parseYaml(text) {
       while (pos < lines.length && lines[pos].lineNo <= j + 1) pos++;
     }
     let res = style[0] === '>'
-      ? collected.join('\n').replace(/([^\n])\n([^\n])/g, '$1 $2')
+      ? collected.join('\n').replace(/([^\n])\n(?=[^\n])/g, '$1 ')
       : collected.join('\n');
     if (chomp === '-') res = res.replace(/\n+$/, '');
     else if (chomp !== '+') res = res.replace(/\n+$/, '') + '\n';
@@ -679,7 +694,7 @@ function parseYaml(text) {
                 itemObj[k] = null;
               }
             } else if (/^[|>][+-]?$/.test(vStr)) {
-              itemObj[k] = parseBlockScalar(vStr, seqIndent, line.lineNo);
+              itemObj[k] = parseBlockScalar(vStr, keyCol, line.lineNo);
             } else if (vStr.startsWith('[') || vStr.startsWith('{')) {
               itemObj[k] = parseFlow(vStr, depth + 1);
             } else {
@@ -710,6 +725,28 @@ function parseYaml(text) {
         }
       }
       return arr;
+    }
+
+    const curClean = stripComment(cur.text).trim();
+    if (curClean.startsWith('[') || curClean.startsWith('{')) {
+      pos++;
+      const val = parseFlow(curClean, depth + 1);
+      checkNoPlainContinuation(cur.indent);
+      return val;
+    }
+    if (/^[|>][+-]?$/.test(curClean)) {
+      pos++;
+      return parseBlockScalar(curClean, cur.indent, cur.lineNo);
+    }
+    if (findKeyColon(curClean) < 0) {
+      if (depth === 0) {
+        pos++;
+        checkUnsupported(curClean, cur.lineNo);
+        const val = parseScalar(curClean);
+        checkNoPlainContinuation(cur.indent);
+        return val;
+      }
+      throw new Error(`invalid YAML mapping on line ${cur.lineNo}: ${cur.text}`);
     }
 
     const mapIndent = cur.indent;

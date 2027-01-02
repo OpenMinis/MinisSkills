@@ -15,7 +15,7 @@ node scripts/zip.js unpack [-f|--force] [--max-mb N] <archive.zip> [dest_dir]
 - Uses a fast 32 KB + 16 KB incompressibility probe on large files (`> 64 KB`) and automatically falls back to Store (`method 0`) when Deflate does not shrink a file (keeps multi-MB random/media archives fast).
 - Skips symlinks and skips the output archive itself during `pack`; rejects duplicate archive entry names.
 - Pre-validates **all** Central Directory entries and **all** destination conflicts (existing files without `-f`, directory/file clashes, duplicate targets, symlink ancestors) **before writing any file**; rejects Zip-Slip, Unix symlinks (`0o120000`), special file types, encrypted entries, ZIP64, and CRC-32 / size mismatches.
-- Preserves Unix executable bits (`0o755` vs `0o644`) on Node.js round-trips (never restores setuid/setgid/sticky). LiteShell's MemFS/WebDAV does not store POSIX mode bits.
+- Preserves Unix executable bits (`0o755` vs `0o644`) on Node.js round-trips (never restores setuid/setgid/sticky). LiteShell's MemFS/WebDAV does not store POSIX mode bits; `unpack` prints a stderr notice when executable entries are present on LiteShell.
 - Default extraction limit: `--max-mb 32` (max `128`), `10,000` entries.
 
 ---
@@ -33,7 +33,7 @@ node scripts/tar.js gunzip [-f|--force] [--max-mb N] <in.gz> <out_file>
 - `pack` enables GZIP automatically when the output filename ends with `.tar.gz`, `.tgz`, or `.gz`, and emits PAX extended headers for paths longer than 99 bytes or containing non-ASCII UTF-8 characters.
 - `list` and `unpack` auto-detect GZIP magic bytes (`1f 8b`) and parse USTAR, PAX (`x`/`g`), and GNU LongName (`L`) headers.
 - Pre-validates all entries and destination conflicts before writing anything; rejects symlinks (`2`), hardlinks (`1`), device/FIFO entries, Tar-Slip paths (after PAX resolution), and GZIP CRC-32/ISIZE mismatches.
-- Preserves executable bits (`0o755`/`0o644`) on Node.js round-trips (LiteShell MemFS/WebDAV does not persist POSIX mode bits).
+- Preserves executable bits (`0o755`/`0o644`) on Node.js round-trips; prints a stderr notice when executable entries are unpacked on LiteShell (no POSIX `chmod`).
 
 ---
 
@@ -64,7 +64,7 @@ node scripts/convert.js --from <csv|tsv|yaml|toml|ini|env|json> --to <json|csv|t
 - Reads a file or `stdin` (default limit `16 MB`, max nesting depth `64`).
 - Rejects prototype-polluting keys (`__proto__`, `constructor`, `prototype`).
 - **CSV / TSV**: full RFC 4180 quoted field, embedded newline, and escaped quote (`""`) support; duplicate headers are deduplicated (`col`, `col_2`, ...).
-- **YAML**: strict practical config subset (mappings, nested objects, sequences, flow `[...]`/`{...}`, block scalars `|`/`>`, quoted scalars, comments). Fails loudly on multi-document streams (`---` at column 0 outside block scalars), multi-line plain scalars, duplicate keys, anchors/aliases (`&`/`*`), merge keys (`<<`), custom tags (`!tag`), or trailing unparsed content.
+- **YAML**: strict practical config subset (mappings, nested objects, sequences, flow `[...]`/`{...}`, block scalars `|`/`>`, quoted scalars, inline `--- <value>`, comments). Fails loudly on multi-document streams (`---` at column 0 outside block scalars), multi-line plain scalars, duplicate keys, anchors/aliases (`&`/`*`), merge keys (`<<`), custom tags (`!tag`), or trailing unparsed content.
 - **TOML**: tables `[a.b]`, array of tables `[[items]]` (with per-element sub-tables `[items.sub]`), inline tables, multiline arrays, and `"""`/`'''` multiline strings (top-level and inside arrays/inline tables). Fails loudly on duplicate keys or duplicate table definitions.
 - **INI / ENV**: fails loudly on malformed lines missing `=` and on duplicate keys within the same section or file.
 
@@ -90,7 +90,7 @@ node scripts/patch.js [--check] [-R|--reverse] [-p N] [--dir DIR] [patch_file|-]
 ```
 
 - Supports multi-file diffs, file creation (`--- /dev/null`), file deletion (`+++ /dev/null`, requiring hunks to empty the entire file), git renames (`rename from`/`rename to`, pure 100% renames and renames with edits, including `-R` reversal), git C-style octal-escaped UTF-8 paths (`"a/\344\270\255.txt"`), and `\ No newline at end of file`.
-- **File modes**: applies `100644`/`100755` `old mode`/`new mode` (and `new file mode`) changes with hunks on Node.js (and reverses them with `-R`); fails loudly on LiteShell (where MemFS/WebDAV has no POSIX `chmod`), on mode-only diffs without hunks, and on unsupported modes.
+- **File modes**: applies `100644`/`100755` `old mode`/`new mode` and `new file mode` with hunks on Node.js (and reverses them with `-R`); on LiteShell (no POSIX `chmod`), allows `new file mode 100644` and fails loudly on `old mode`/`new mode` changes or `new file mode 100755`. Mode-only diffs without hunks and unsupported modes fail loudly everywhere.
 - **Strict matching**: hunks match exact line numbers and context lines (no fuzz/offset matching).
 - **Fail-loud unsupported diffs**: refuses binary patches, git symlink patches (`mode 120000`), `copy from`/`copy to`, partial deletions (`+++ /dev/null` leaving remaining lines), and mode-only diffs without hunks.
 - **Two-phase pre-validated apply**: validates all target paths (contained inside `--dir`, no `..`, no symlinks, no non-directory parent files or intra-patch path conflicts) and computes all patched outputs in memory before writing.
@@ -127,7 +127,7 @@ node scripts/gh-get.js [--ref BRANCH|TAG|SHA] [--subdir PATH] [--max-mb N] [-f|-
 - Requires network access enabled in LiteShell.
 - Strictly validates `owner/repo` and `ref`; only connects to `https://api.github.com` and `https://codeload.github.com`.
 - Uses `GITHUB_TOKEN` from environment if set (never printed or logged).
-- Strips GitHub's wrapper directory and pre-validates all destination conflicts before extracting with full Zip-Slip, Zip-Bomb (`--max-mb`, default `32`), CRC-32, and no-clobber protection (repo symlinks are safely skipped).
+- Strips GitHub's wrapper directory and pre-validates all destination conflicts before extracting with full Zip-Slip, Zip-Bomb (`--max-mb`, default `32`), CRC-32, and no-clobber protection (repo symlinks are safely skipped; preserves executable bits on Node.js and prints a stderr notice on LiteShell when executable entries are unpacked).
 
 ---
 

@@ -985,7 +985,7 @@ async function cmdUnpack(rt, rest) {
   await rt.mkdir(destRoot, { recursive: true });
 
   // Phase 2: Extract validated plan
-  let extractedBytes = 0, fileCount = 0;
+  let extractedBytes = 0, fileCount = 0, execSkipped = 0;
   for (const item of plan) {
     await rt.sleep(0);
     const { entry, isDir, target } = item;
@@ -998,10 +998,14 @@ async function cmdUnpack(rt, rest) {
     const budget = maxBytes - extractedBytes;
     const raw = await extractZipEntryBytes(buf, entry, budget, rt.sleep);
     extractedBytes += raw.length;
+    if (entry.isExec && !rt.isNode) execSkipped++;
     await rt.writeFile(target, raw, { executable: entry.isExec });
     fileCount++;
   }
   console.log(`Unpacked ${fileCount} files (${extractedBytes} bytes) -> ${pos[1] || '.'}`);
+  if (execSkipped > 0) {
+    console.error(`zip: note: ${execSkipped} executable bit(s) not preserved on LiteShell (no POSIX chmod)`);
+  }
 }
 
 function hasHelpFlag(args) {
