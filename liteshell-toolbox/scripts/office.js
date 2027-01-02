@@ -77,7 +77,8 @@ function createRuntime() {
       },
       async writeFile(p, data, opts = {}) {
         await nfs.writeFile(p, typeof data === 'string' ? te.encode(data) : data);
-        if (opts && opts.executable) await nfs.chmod(p, 0o755);
+        if (opts && opts.mode !== undefined) await nfs.chmod(p, opts.mode);
+        else if (opts && opts.executable) await nfs.chmod(p, 0o755);
       },
       async rm(p) {
         await nfs.rm(p, { force: true });
@@ -131,6 +132,7 @@ function createRuntime() {
       const e = Math.max(s, Math.min(all.length, s + Math.max(0, length)));
       return all.subarray(s, e);
     },
+    // LiteShell MemFS/WebDAV has no POSIX chmod/mode API; executable/mode bits are preserved on Node.js only.
     writeFile: (p, data) => fs.writeFile(p, data),
     rm: (p) => fs.rm(p, { force: true }),
     async readStdinBytes(maxBytes = 16 * 1024 * 1024) {
@@ -193,6 +195,9 @@ async function assertNoSymlinkAncestors(rt, destRoot, rel) {
     const st = await rt.stat(cur);
     if (st && st.isSymlink) {
       throw new Error(`refusing to traverse or overwrite symlink: ${cur}`);
+    }
+    if (i < segs.length - 1 && st && !st.isDir) {
+      throw new Error(`parent path exists and is not a directory: ${cur}`);
     }
   }
 }
@@ -1074,9 +1079,17 @@ function mdEscapeCell(s) {
   return String(s ?? '').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').trim();
 }
 
+function maxRowLen(rows, minVal = 0) {
+  let m = minVal;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].length > m) m = rows[i].length;
+  }
+  return m;
+}
+
 function formatMdTable(rows) {
   if (!rows.length) return '';
-  const cols = Math.max(...rows.map((r) => r.length), 1);
+  const cols = maxRowLen(rows, 1);
   const norm = rows.map((r) => Array.from({ length: cols }, (_, i) => mdEscapeCell(r[i] ?? '')));
   const lines = [
     '| ' + norm[0].join(' | ') + ' |',
@@ -1125,7 +1138,7 @@ function dedupHeaders(headerRow, width) {
 
 function formatRowsJson(rows) {
   if (!rows.length) return '[]';
-  const width = Math.max(...rows.map((r) => r.length), 0);
+  const width = maxRowLen(rows, 0);
   const headers = dedupHeaders(rows[0], width);
   const out = [];
   for (let r = 1; r < rows.length; r++) {
@@ -1143,7 +1156,7 @@ function extractDocxParagraphText(pNode) {
   let out = '';
   const walk = (n) => {
     if (!n || !n.tag) return;
-    if (n.local === 'del' || n.local === 'delText' || n.local === 'instrText') return;
+    if (n.local === 'del' || n.local === 'delText' || n.local === 'instrText' || n.local === 'moveFrom') return;
     if (n.local === 't') { out += xmlText(n); return; }
     if (n.local === 'tab') { out += '\t'; return; }
     if (n.local === 'br' || n.local === 'cr') { out += '\n'; return; }
@@ -1165,7 +1178,7 @@ function extractDocxParagraphBlock(pNode) {
   return { type: 'paragraph', text: txt };
 }
 
-const DOCX_TRANSPARENT = new Set(['sdt', 'sdtContent', 'customXml', 'smartTag', 'ins']);
+const DOCX_TRANSPARENT = new Set(['sdt', 'sdtContent', 'customXml', 'smartTag', 'ins', 'moveTo']);
 
 function collectDocxDirect(container, targetLocal, out = []) {
   for (const ch of container.children || []) {
@@ -1265,29 +1278,47 @@ function normalizeZipRelPath(baseDir, target) {
 }
 
 const BUILTIN_DATE_NUMFMT_IDS = new Set([
-  14, 15, 16, 17, 18, 19, 20, 21, 22,
+  14, 15, 16, 17, 22,
   27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
-  45, 46, 47, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+  50, 51, 52, 53, 54, 55, 56, 57, 58,
 ]);
+const BUILTIN_TIME_NUMFMT_IDS = new Set([18, 19, 20, 21]);
+const BUILTIN_DURATION_NUMFMT_IDS = new Set([45, 46, 47]);
 
-function isDateFormatCode(code) {
-  if (!code) return false;
-  const cleaned = code
+function classifyDateFormatCode(code) {
+  if (!code) return null;
+  const noQuotes = code
     .replace(/"[^"]*"/g, '')
-    .replace(/\[[^\]]*\]/g, '')
     .replace(/\\./g, '');
-  return /[ymdhs]/i.test(cleaned) && !/[#0?%]/.test(cleaned.replace(/s\.0+/gi, ''));
+  const hasElapsedBracket = /\[(?:h+|m+|s+)\]/i.test(noQuotes);
+  const cleaned = noQuotes.replace(/\[[^\]]*\]/g, '');
+  if (/[#0?%]/.test(cleaned.replace(/s\.0+/gi, ''))) return null;
+  if (hasElapsedBracket) return 'duration';
+  if (/[yd]/i.test(cleaned)) return 'date';
+  if (/[hs]/i.test(cleaned)) return 'time';
+  if (/m/i.test(cleaned)) return 'date';
+  return null;
+}
+
+function formatExcelDuration(serial) {
+  const sign = serial < 0 ? '-' : '';
+  const totalSec = Math.round(Math.abs(serial) * 86400);
+  const hh = String(Math.floor(totalSec / 3600)).padStart(2, '0');
+  const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+  const ss = String(totalSec % 60).padStart(2, '0');
+  return `${sign}${hh}:${mm}:${ss}`;
+}
+
+function formatExcelClockTime(serial) {
+  const totalSec = Math.round(serial * 86400);
+  const hh = String(Math.floor(totalSec / 3600) % 24).padStart(2, '0');
+  const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+  const ss = String(totalSec % 60).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
 }
 
 function excelSerialToIso(serial, date1904) {
-  // Pure time value (0 <= serial < 1), e.g., 0.5 -> "12:00:00"
-  if (serial >= 0 && serial < 1) {
-    const totalSec = Math.round(serial * 86400);
-    const hh = String(Math.floor(totalSec / 3600) % 24).padStart(2, '0');
-    const mm = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
-    const ss = String(totalSec % 60).padStart(2, '0');
-    return `${hh}:${mm}:${ss}`;
-  }
+  if (serial >= 0 && serial < 1) return formatExcelClockTime(serial);
   const whole = Math.floor(serial);
   const frac = serial - whole;
   const ms = date1904
@@ -1301,9 +1332,9 @@ function excelSerialToIso(serial, date1904) {
 }
 
 async function loadXlsxDateStyles(zr) {
-  const dateStyleSet = new Set();
+  const styleKinds = new Map();
   const stylesXml = await zr.readText('xl/styles.xml');
-  if (!stylesXml) return dateStyleSet;
+  if (!stylesXml) return styleKinds;
   const doc = parseXml(stylesXml);
   const customFmts = new Map();
   for (const nf of xmlFindAll(doc, 'numFmt')) {
@@ -1311,16 +1342,19 @@ async function loadXlsxDateStyles(zr) {
     if (Number.isFinite(id) && nf.attrs.formatCode) customFmts.set(id, nf.attrs.formatCode);
   }
   const cellXfs = xmlFindFirst(doc, 'cellXfs');
-  if (!cellXfs) return dateStyleSet;
+  if (!cellXfs) return styleKinds;
   let xfIdx = 0;
   for (const xf of (cellXfs.children || []).filter((c) => c.local === 'xf')) {
     const fmtId = parseInt(xf.attrs.numFmtId, 10);
-    if (BUILTIN_DATE_NUMFMT_IDS.has(fmtId) || isDateFormatCode(customFmts.get(fmtId))) {
-      dateStyleSet.add(xfIdx);
-    }
+    let kind = null;
+    if (BUILTIN_DURATION_NUMFMT_IDS.has(fmtId)) kind = 'duration';
+    else if (BUILTIN_TIME_NUMFMT_IDS.has(fmtId)) kind = 'time';
+    else if (BUILTIN_DATE_NUMFMT_IDS.has(fmtId)) kind = 'date';
+    else kind = classifyDateFormatCode(customFmts.get(fmtId));
+    if (kind) styleKinds.set(xfIdx, kind);
     xfIdx++;
   }
-  return dateStyleSet;
+  return styleKinds;
 }
 
 async function listXlsxWorkbookMeta(zr) {
@@ -1392,12 +1426,17 @@ async function extractXlsx(zr, sheetSel, format) {
         } else if (t === 'str' || t === 'e') {
           val = xmlText(xmlFindFirst(c, 'v'));
         } else {
-          // Numeric (or date/time-formatted numeric) cell
+          // Numeric (or date/time/duration-formatted numeric) cell
           const rawV = xmlText(xmlFindFirst(c, 'v')).trim();
           if (rawV !== '') {
             const num = Number(rawV);
             if (Number.isFinite(num)) {
-              if (dateStyles.has(sIdx) && num >= 0) {
+              const styleKind = dateStyles.get(sIdx);
+              if (styleKind === 'duration') {
+                val = formatExcelDuration(num);
+              } else if (styleKind === 'time') {
+                val = (num >= 0 && num < 1) ? formatExcelClockTime(num) : num;
+              } else if (styleKind === 'date' && num >= 0) {
                 val = excelSerialToIso(num, date1904);
               } else if (/^[+-]?\d+$/.test(rawV) && !Number.isSafeInteger(num)) {
                 // Preserve integers exceeding IEEE-754 MAX_SAFE_INTEGER as exact strings
@@ -1445,6 +1484,25 @@ function numericPathSort(a, b) {
   return na - nb || a.localeCompare(b);
 }
 
+async function resolvePptxNotesPath(zr, slidePath) {
+  const slideFile = slidePath.slice(slidePath.lastIndexOf('/') + 1);
+  const relsPath = `ppt/slides/_rels/${slideFile}.rels`;
+  const relsXml = await zr.readText(relsPath);
+  if (relsXml) {
+    for (const rel of xmlFindAll(parseXml(relsXml), 'Relationship')) {
+      const type = (rel.attrs.Type || '').toLowerCase();
+      const target = rel.attrs.Target || '';
+      if (target && (type.endsWith('/notesslide') || /(?:^|\/)notesslides\//i.test(target))) {
+        return normalizeZipRelPath('ppt/slides', target);
+      }
+    }
+    return null;
+  }
+  // Fallback for minimal synthetic decks lacking ppt/slides/_rels/*.rels
+  const m = /(\d+)\.xml$/i.exec(slideFile);
+  return m ? `ppt/notesSlides/notesSlide${m[1]}.xml` : null;
+}
+
 async function extractPptx(zr, format) {
   const slidePaths = zr.list('ppt/slides/slide').filter((p) => /^ppt\/slides\/slide\d+\.xml$/i.test(p)).sort(numericPathSort);
   const slides = [];
@@ -1456,9 +1514,9 @@ async function extractPptx(zr, format) {
       const txt = xmlFindAll(p, 't').map(xmlText).join('').trim();
       if (txt) lines.push(txt);
     }
-    const notePath = `ppt/notesSlides/notesSlide${i + 1}.xml`;
+    const notePath = await resolvePptxNotesPath(zr, slidePaths[i]);
     let notes = '';
-    if (zr.has(notePath)) {
+    if (notePath && zr.has(notePath)) {
       const nDoc = parseXml(await zr.readText(notePath));
       const nLines = xmlFindAll(nDoc, 'p').map((p) => xmlFindAll(p, 't').map(xmlText).join('').trim()).filter(Boolean);
       if (nLines.length) notes = nLines.join(' ');

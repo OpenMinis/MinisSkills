@@ -45,11 +45,11 @@ node scripts/office.js extract [--format md|json|csv] [--sheet NAME|INDEX] [--ma
 ```
 
 - `--format md` (default) and `--format json` work for **all 4 formats**. `--format csv` and `--sheet` apply to `.xlsx` only (rejected with a non-zero error on other formats or with `info`).
-- **`.docx`**: extracts headings (`Heading1..6`), paragraphs, list items, and tables—including block-level and cell-level `<w:sdt>` content controls and inline rendering of nested `<w:tbl>` tables—while skipping deleted revisions (`<w:del>`). `--format json` emits `{ type: "docx", blocks, tables }`.
+- **`.docx`**: extracts headings (`Heading1..6`), paragraphs, list items, and tables—including block-level and cell-level `<w:sdt>` content controls, `<w:moveTo>`, and inline rendering of nested `<w:tbl>` tables—while skipping deleted/moved-from tracked revisions (`<w:del>`, `<w:moveFrom>`). `--format json` emits `{ type: "docx", blocks, tables }`.
 - **`.xlsx`**: lists sheets with `info`; extracts a single sheet (`--sheet Sales` or `--sheet 1`, 1-based) or all sheets as `md`, `csv`, or `json`.
-  - In `json` mode, numeric cells emit native JSON `number` values (integers exceeding `Number.MAX_SAFE_INTEGER` are preserved as exact strings), booleans emit `boolean`, date/time-formatted cells (via `xl/styles.xml` and `date1904`) emit timezone-less ISO-8601 wall-clock strings (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, or `HH:MM:SS` for pure time serials `0 <= serial < 1`), and duplicate headers are deduplicated (`Amount`, `Amount_2`, ...).
+  - In `json` mode, numeric cells emit native JSON `number` values (integers exceeding `Number.MAX_SAFE_INTEGER` are preserved as exact strings), booleans emit `boolean`, duplicate headers are deduplicated (`Amount`, `Amount_2`, ...), and Excel date/time/duration styles (`xl/styles.xml`, `date1904`) are distinguished cleanly: date cells emit timezone-less ISO-8601 (`YYYY-MM-DD` / `YYYY-MM-DDTHH:MM:SS`), pure clock-time cells emit `HH:MM:SS` for `0 <= serial < 1` (keeping raw numbers for `>= 1`), and elapsed duration cells (`[h]:mm`, format `46`, etc.) emit total `HH:MM:SS` (e.g., `1.5` → `"36:00:00"`).
   - Merged cells: only the top-left cell of a merged range stores a value in OOXML; secondary cells emit `""`.
-- **`.pptx`**: extracts slides in numerical order plus speaker notes (`notesSlideN.xml`). `--format json` emits `{ type: "pptx", slides: [{ slide, lines, notes }] }`.
+- **`.pptx`**: extracts slides in numerical order plus speaker notes matched via `ppt/slides/_rels/<slide>.rels` (falling back to `notesSlideN.xml` only if `.rels` is absent). `--format json` emits `{ type: "pptx", slides: [{ slide, lines, notes }] }`.
 - **`.epub`**: parses `META-INF/container.xml` → OPF manifest/spine in reading order. `--format json` emits `{ type: "epub", title, chapters: [{ index, path, text }] }`.
 - Security: default `--max-mb 16` (max `64`), rejects ZIP traversal in internal rels/OPF paths, disables XML DTD/entity expansion (no XXE / Billion Laughs).
 
@@ -64,8 +64,8 @@ node scripts/convert.js --from <csv|tsv|yaml|toml|ini|env|json> --to <json|csv|t
 - Reads a file or `stdin` (default limit `16 MB`, max nesting depth `64`).
 - Rejects prototype-polluting keys (`__proto__`, `constructor`, `prototype`).
 - **CSV / TSV**: full RFC 4180 quoted field, embedded newline, and escaped quote (`""`) support; duplicate headers are deduplicated (`col`, `col_2`, ...).
-- **YAML**: strict practical config subset (mappings, nested objects, sequences, flow `[...]`/`{...}`, block scalars `|`/`>`, quoted scalars, comments). Fails loudly on multi-document streams (`---`), multi-line plain scalars, duplicate keys, anchors/aliases (`&`/`*`), merge keys (`<<`), custom tags (`!tag`), or trailing unparsed content.
-- **TOML**: tables `[a.b]`, array of tables `[[items]]`, inline tables, multiline arrays, and `"""`/`'''` multiline strings. Fails loudly on duplicate keys or duplicate table definitions.
+- **YAML**: strict practical config subset (mappings, nested objects, sequences, flow `[...]`/`{...}`, block scalars `|`/`>`, quoted scalars, comments). Fails loudly on multi-document streams (`---` at column 0 outside block scalars), multi-line plain scalars, duplicate keys, anchors/aliases (`&`/`*`), merge keys (`<<`), custom tags (`!tag`), or trailing unparsed content.
+- **TOML**: tables `[a.b]`, array of tables `[[items]]` (with per-element sub-tables `[items.sub]`), inline tables, multiline arrays, and `"""`/`'''` multiline strings (top-level and inside arrays/inline tables). Fails loudly on duplicate keys or duplicate table definitions.
 - **INI / ENV**: fails loudly on malformed lines missing `=` and on duplicate keys within the same section or file.
 
 ---
@@ -89,10 +89,11 @@ node scripts/html2md.js [--mode md|meta|links|tables] [--base URL] [--max-mb N] 
 node scripts/patch.js [--check] [-R|--reverse] [-p N] [--dir DIR] [patch_file|-]
 ```
 
-- Supports multi-file diffs, file creation (`--- /dev/null`), file deletion (`+++ /dev/null`), git renames (`rename from`/`rename to`, pure 100% renames and renames with edits, including `-R` reversal), git C-style octal-escaped UTF-8 paths (`"a/\344\270\255.txt"`), and `\ No newline at end of file`.
+- Supports multi-file diffs, file creation (`--- /dev/null`), file deletion (`+++ /dev/null`, requiring hunks to empty the entire file), git renames (`rename from`/`rename to`, pure 100% renames and renames with edits, including `-R` reversal), git C-style octal-escaped UTF-8 paths (`"a/\344\270\255.txt"`), and `\ No newline at end of file`.
+- **File modes**: applies `100644`/`100755` `old mode`/`new mode` (and `new file mode`) changes with hunks on Node.js (and reverses them with `-R`); fails loudly on LiteShell (where MemFS/WebDAV has no POSIX `chmod`), on mode-only diffs without hunks, and on unsupported modes.
 - **Strict matching**: hunks match exact line numbers and context lines (no fuzz/offset matching).
-- **Fail-loud unsupported diffs**: refuses binary patches, git symlink patches (`mode 120000`), `copy from`/`copy to`, and mode-only diffs without hunks instead of silently dropping them.
-- **Two-phase atomic apply**: validates all target paths (contained inside `--dir`, no `..`, no symlinks) and applies all hunks in memory before modifying any file.
+- **Fail-loud unsupported diffs**: refuses binary patches, git symlink patches (`mode 120000`), `copy from`/`copy to`, partial deletions (`+++ /dev/null` leaving remaining lines), and mode-only diffs without hunks.
+- **Two-phase pre-validated apply**: validates all target paths (contained inside `--dir`, no `..`, no symlinks, no non-directory parent files or intra-patch path conflicts) and computes all patched outputs in memory before writing.
 
 ---
 

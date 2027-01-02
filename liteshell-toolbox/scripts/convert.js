@@ -77,7 +77,8 @@ function createRuntime() {
       },
       async writeFile(p, data, opts = {}) {
         await nfs.writeFile(p, typeof data === 'string' ? te.encode(data) : data);
-        if (opts && opts.executable) await nfs.chmod(p, 0o755);
+        if (opts && opts.mode !== undefined) await nfs.chmod(p, opts.mode);
+        else if (opts && opts.executable) await nfs.chmod(p, 0o755);
       },
       async rm(p) {
         await nfs.rm(p, { force: true });
@@ -131,6 +132,7 @@ function createRuntime() {
       const e = Math.max(s, Math.min(all.length, s + Math.max(0, length)));
       return all.subarray(s, e);
     },
+    // LiteShell MemFS/WebDAV has no POSIX chmod/mode API; executable/mode bits are preserved on Node.js only.
     writeFile: (p, data) => fs.writeFile(p, data),
     rm: (p) => fs.rm(p, { force: true }),
     async readStdinBytes(maxBytes = 16 * 1024 * 1024) {
@@ -193,6 +195,9 @@ async function assertNoSymlinkAncestors(rt, destRoot, rel) {
     const st = await rt.stat(cur);
     if (st && st.isSymlink) {
       throw new Error(`refusing to traverse or overwrite symlink: ${cur}`);
+    }
+    if (i < segs.length - 1 && st && !st.isDir) {
+      throw new Error(`parent path exists and is not a directory: ${cur}`);
     }
   }
 }
@@ -315,6 +320,14 @@ function dedupHeaders(rawHeaders) {
   return out;
 }
 
+function maxRowLen(rows, minVal = 0) {
+  let m = minVal;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].length > m) m = rows[i].length;
+  }
+  return m;
+}
+
 // ---- CSV / TSV (RFC 4180) ----
 function parseDelimited(text, delim, noHeader) {
   const rows = [];
@@ -343,7 +356,7 @@ function parseDelimited(text, delim, noHeader) {
   if (field !== '' || row.length > 0) { row.push(field); rows.push(row); }
   if (!rows.length) return [];
   if (noHeader) return rows;
-  const width = Math.max(...rows.map((r) => r.length), 0);
+  const width = maxRowLen(rows, 0);
   const headers = dedupHeaders(Array.from({ length: width }, (_, i) => rows[0][i] ?? ''));
   const out = [];
   for (let r = 1; r < rows.length; r++) {
@@ -457,9 +470,29 @@ function splitTopLevel(s, sep = ',') {
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (q) {
+      if (q === '"""' || q === "'''") {
+        if (q === '"""' && ch === '\\') {
+          cur += ch + (i + 1 < s.length ? s[++i] : '');
+          continue;
+        }
+        if (s.startsWith(q, i)) {
+          let extra = 0;
+          while (extra < 2 && s[i + 3 + extra] === q[0]) extra++;
+          cur += s.slice(i, i + 3 + extra);
+          i += 2 + extra;
+          q = null;
+          continue;
+        }
+        cur += ch;
+        continue;
+      }
       cur += ch;
       if (ch === '\\' && q === '"') { if (i + 1 < s.length) cur += s[++i]; continue; }
       if (ch === q) q = null;
+    } else if (s.startsWith('"""', i) || s.startsWith("'''", i)) {
+      q = s.slice(i, i + 3);
+      cur += q;
+      i += 2;
     } else if (ch === '"' || ch === "'") {
       q = ch; cur += ch;
     } else if (ch === '[' || ch === '{') {
@@ -518,25 +551,46 @@ function parseFlow(s, depth) {
 }
 
 // ---- YAML (strict practical config subset: fail-loud on multi-doc, multi-line plain scalars, anchors/tags, duplicate keys) ----
+function yamlStartsBlockScalar(text) {
+  const clean = stripComment(text).trim();
+  if (clean.startsWith('- ')) {
+    const after = clean.slice(1).trim();
+    if (/^[|>][+-]?$/.test(after)) return true;
+    const ci = findKeyColon(after);
+    if (ci >= 0 && /^[|>][+-]?$/.test(after.slice(ci + 1).trim())) return true;
+    return false;
+  }
+  const ci = findKeyColon(clean);
+  return ci >= 0 && /^[|>][+-]?$/.test(clean.slice(ci + 1).trim());
+}
+
 function parseYaml(text) {
   const rawLines = text.replace(/\r\n/g, '\n').split('\n');
   const lines = [];
   let seenDocStart = false;
   let seenDocEnd = false;
   let seenContent = false;
+  let blockBaseIndent = -1;
 
   for (let idx = 0; idx < rawLines.length; idx++) {
     const raw = rawLines[idx];
     const trimmed = raw.trim();
+    if (blockBaseIndent >= 0) {
+      if (!trimmed) continue;
+      const bInd = raw.length - raw.trimStart().length;
+      if (bInd > blockBaseIndent) continue;
+      blockBaseIndent = -1;
+    }
     if (!trimmed || trimmed.startsWith('#')) continue;
-    if (trimmed === '---' || /^---\s/.test(trimmed)) {
+    // Per YAML 1.2, document markers (--- / ...) only apply at column 0 outside block scalars
+    if (raw === '---' || /^---\s/.test(raw)) {
       if (seenContent || seenDocStart) {
         throw new Error(`multi-document YAML streams (---) are not supported (line ${idx + 1})`);
       }
       seenDocStart = true;
       continue;
     }
-    if (trimmed === '...' || /^\.\.\.\s/.test(trimmed)) {
+    if (raw === '...' || /^\.\.\.\s/.test(raw)) {
       seenDocEnd = true;
       continue;
     }
@@ -546,7 +600,9 @@ function parseYaml(text) {
     const indent = raw.length - raw.trimStart().length;
     if (raw.slice(0, indent).includes('\t')) throw new Error(`YAML tabs in indentation not supported (line ${idx + 1})`);
     seenContent = true;
-    lines.push({ indent, text: raw.slice(indent), raw, lineNo: idx + 1 });
+    const content = raw.slice(indent);
+    lines.push({ indent, text: content, raw, lineNo: idx + 1 });
+    if (yamlStartsBlockScalar(content)) blockBaseIndent = indent;
   }
   if (!lines.length) return null;
 
@@ -598,7 +654,8 @@ function parseYaml(text) {
       const seqIndent = cur.indent;
       while (pos < lines.length && lines[pos].indent === seqIndent && (lines[pos].text === '-' || lines[pos].text.startsWith('- '))) {
         const line = lines[pos++];
-        const after = stripComment(line.text.slice(1)).trim();
+        const afterDash = line.text.slice(1);
+        const after = stripComment(afterDash).trim();
         if (!after) {
           arr.push(pos < lines.length && lines[pos].indent > seqIndent ? parseNode(seqIndent + 1, depth + 1) : null);
         } else if (/^[|>][+-]?$/.test(after)) {
@@ -614,23 +671,30 @@ function parseYaml(text) {
             if (k === '<<') throw new Error(`unsupported YAML merge key '<<' on line ${line.lineNo}`);
             const vStr = after.slice(ci + 1).trim();
             checkUnsupported(vStr, line.lineNo);
-            const itemIndent = seqIndent + 2;
+            const keyCol = seqIndent + 1 + (afterDash.length - afterDash.trimStart().length);
             if (!vStr) {
-              itemObj[k] = pos < lines.length && lines[pos].indent > seqIndent ? parseNode(seqIndent + 1, depth + 1) : null;
+              if (pos < lines.length && (lines[pos].indent > keyCol || (lines[pos].indent === keyCol && (lines[pos].text === '-' || lines[pos].text.startsWith('- '))))) {
+                itemObj[k] = parseNode(lines[pos].indent, depth + 1);
+              } else {
+                itemObj[k] = null;
+              }
             } else if (/^[|>][+-]?$/.test(vStr)) {
               itemObj[k] = parseBlockScalar(vStr, seqIndent, line.lineNo);
             } else if (vStr.startsWith('[') || vStr.startsWith('{')) {
               itemObj[k] = parseFlow(vStr, depth + 1);
             } else {
               itemObj[k] = parseScalar(vStr);
-              if (pos < lines.length && lines[pos].indent > itemIndent) {
+              if (pos < lines.length && lines[pos].indent > keyCol) {
                 throw new Error(
                   `multi-line plain YAML scalar not supported on line ${lines[pos].lineNo} (use block scalar | or >, or a quoted string)`,
                 );
               }
             }
             if (pos < lines.length && lines[pos].indent > seqIndent) {
-              const extra = parseNode(lines[pos].indent, depth + 1);
+              if (lines[pos].indent !== keyCol) {
+                throw new Error(`invalid YAML indentation on line ${lines[pos].lineNo}`);
+              }
+              const extra = parseNode(keyCol, depth + 1);
               if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
                 for (const ek of Object.keys(extra)) setUnique(itemObj, ek, extra[ek], `line ${line.lineNo}`);
               } else {
@@ -742,9 +806,47 @@ function parseTomlKeyPath(raw) {
   return parts;
 }
 
+function parseTomlTripleString(t) {
+  const delim = t.slice(0, 3);
+  const isBasic = delim === '"""';
+  for (let j = 3; j <= t.length - 3; j++) {
+    if (isBasic && t[j] === '\\') { j++; continue; }
+    if (t.startsWith(delim, j)) {
+      let extra = 0;
+      while (extra < 2 && t[j + 3 + extra] === delim[0]) extra++;
+      const afterIdx = j + 3 + extra;
+      if (afterIdx !== t.length) {
+        throw new Error(`unexpected trailing tokens after TOML multiline string: ${t.slice(afterIdx)}`);
+      }
+      let inner = t.slice(3, j + extra);
+      if (inner.startsWith('\n')) inner = inner.slice(1);
+      return isBasic ? unescapeBasicString(inner) : inner;
+    }
+  }
+  throw new Error(`unterminated TOML multiline string (${delim})`);
+}
+
+function findTomlEq(line) {
+  let q = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (q) {
+      if (ch === '\\' && q === '"') { i++; continue; }
+      if (ch === q) q = null;
+    } else if (ch === '"' || ch === "'") q = ch;
+    else if (ch === '#') return -1;
+    else if (ch === '=') return i;
+  }
+  return -1;
+}
+
 function parseTomlValue(s, depth = 0) {
   if (depth > MAX_DEPTH) throw new Error(`TOML exceeds max nesting depth (${MAX_DEPTH})`);
   const t = s.trim();
+  if (!t) throw new Error('empty TOML value');
+  if (t.startsWith('"""') || t.startsWith("'''")) {
+    return parseTomlTripleString(t);
+  }
   if (t.startsWith('[') && t.endsWith(']')) {
     const inner = t.slice(1, -1).trim();
     if (!inner) return [];
@@ -755,7 +857,7 @@ function parseTomlValue(s, depth = 0) {
     const obj = safeObj();
     if (!inner) return obj;
     for (const pair of splitTopLevel(inner, ',')) {
-      const eq = pair.indexOf('=');
+      const eq = findTomlEq(pair);
       if (eq < 0) throw new Error(`invalid TOML inline table entry: ${pair}`);
       const k = parseKey(pair.slice(0, eq));
       setUnique(obj, k, parseTomlValue(pair.slice(eq + 1), depth + 1), 'TOML inline table');
@@ -765,126 +867,140 @@ function parseTomlValue(s, depth = 0) {
   return parseScalar(t);
 }
 
+function scanTomlRhs(lines, startIdx, firstPart) {
+  let quote = null;
+  let depth = 0;
+  let out = '';
+  let i = startIdx;
+
+  const processChunk = (chunk) => {
+    for (let j = 0; j < chunk.length; j++) {
+      const ch = chunk[j];
+      if (quote) {
+        if (quote === '"""' || quote === "'''") {
+          if (quote === '"""' && ch === '\\') {
+            out += ch;
+            if (j + 1 < chunk.length) out += chunk[++j];
+            continue;
+          }
+          if (chunk.startsWith(quote, j)) {
+            let extra = 0;
+            while (extra < 2 && chunk[j + 3 + extra] === quote[0]) extra++;
+            out += chunk.slice(j, j + 3 + extra);
+            j += 2 + extra;
+            quote = null;
+            continue;
+          }
+          out += ch;
+        } else {
+          out += ch;
+          if (quote === '"' && ch === '\\') {
+            if (j + 1 < chunk.length) out += chunk[++j];
+            continue;
+          }
+          if (ch === quote) quote = null;
+        }
+      } else {
+        if (ch === '#') break;
+        if (chunk.startsWith('"""', j) || chunk.startsWith("'''", j)) {
+          quote = chunk.slice(j, j + 3);
+          out += quote;
+          j += 2;
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+          out += ch;
+        } else if (ch === '[' || ch === '{') {
+          depth++;
+          out += ch;
+        } else if (ch === ']' || ch === '}') {
+          depth--;
+          if (depth < 0) throw new Error(`unexpected '${ch}' in TOML (line ${i + 1})`);
+          out += ch;
+        } else {
+          out += ch;
+        }
+      }
+    }
+  };
+
+  processChunk(firstPart);
+  if (quote === '"' || quote === "'") throw new Error(`unterminated TOML string on line ${i + 1}`);
+  while (quote !== null || depth > 0) {
+    if (i + 1 >= lines.length) throw new Error(`unterminated TOML value starting on line ${startIdx + 1}`);
+    out += '\n';
+    i++;
+    processChunk(lines[i]);
+    if (quote === '"' || quote === "'") throw new Error(`unterminated TOML string on line ${i + 1}`);
+  }
+  return { rhs: out.trim(), endIdx: i };
+}
+
 function parseToml(text) {
   const root = safeObj();
   let current = root;
-  const definedTables = new Set();
+  const explicitTables = new WeakSet();
   const lines = text.replace(/\r\n/g, '\n').split('\n');
-
-  const findClosingTriple = (str, startIdx, delim, isBasic) => {
-    for (let j = startIdx; j <= str.length - 3; j++) {
-      if (isBasic && str[j] === '\\') { j++; continue; }
-      if (str.startsWith(delim, j)) {
-        // TOML allows up to 2 extra quotes before closing triple delimiter (e.g. `"""""`)
-        let extra = 0;
-        while (extra < 2 && str[j + 3 + extra] === delim[0]) extra++;
-        return { endIdx: j + extra, afterIdx: j + 3 + extra };
-      }
-    }
-    return null;
-  };
 
   for (let i = 0; i < lines.length; i++) {
     const rawLine = lines[i];
     const trimmedRaw = rawLine.trim();
     if (!trimmedRaw || trimmedRaw.startsWith('#')) continue;
 
-    // Check key = """...""" or '''...''' BEFORE comment stripping so `#` inside multiline strings is preserved
-    const eqPos = rawLine.indexOf('=');
-    if (eqPos > 0 && !trimmedRaw.startsWith('[')) {
-      const lhs = rawLine.slice(0, eqPos).trim();
-      const rhsStart = rawLine.slice(eqPos + 1).trimStart();
-      if (rhsStart.startsWith('"""') || rhsStart.startsWith("'''")) {
-        const delim = rhsStart.slice(0, 3);
-        const isBasic = delim === '"""';
-        let rest = rhsStart.slice(3);
-        let acc = '';
-        let closed = false;
-        let hit = findClosingTriple(rest, 0, delim, isBasic);
-        if (hit) {
-          acc = rest.slice(0, hit.endIdx);
-          const trailing = stripComment(rest.slice(hit.afterIdx)).trim();
-          if (trailing) throw new Error(`unexpected trailing tokens after TOML multiline string on line ${i + 1}`);
-          closed = true;
-        } else {
-          // Per TOML spec, trim immediate newline right after opening delimiter
-          acc = rest === '' ? '' : rest + '\n';
-          while (i + 1 < lines.length) {
-            const nextL = lines[++i];
-            hit = findClosingTriple(nextL, 0, delim, isBasic);
-            if (hit) {
-              acc += nextL.slice(0, hit.endIdx);
-              const trailing = stripComment(nextL.slice(hit.afterIdx)).trim();
-              if (trailing) throw new Error(`unexpected trailing tokens after TOML multiline string on line ${i + 1}`);
-              closed = true;
-              break;
-            }
-            acc += nextL + '\n';
-          }
-        }
-        if (!closed) throw new Error(`unterminated TOML multiline string (${delim})`);
-        const val = isBasic ? unescapeBasicString(acc) : acc;
-        const keyPath = parseTomlKeyPath(lhs);
-        let target = current;
-        for (let k = 0; k < keyPath.length - 1; k++) {
-          const seg = keyPath[k];
+    if (trimmedRaw.startsWith('[')) {
+      const line = stripComment(rawLine).trim();
+      if (!line) continue;
+
+      if (line.startsWith('[[') && line.endsWith(']]')) {
+        const path = parseTomlKeyPath(line.slice(2, -2).trim());
+        let target = root;
+        for (let k = 0; k < path.length - 1; k++) {
+          const seg = path[k];
           if (target[seg] === undefined) target[seg] = safeObj();
-          else if (typeof target[seg] !== 'object' || target[seg] === null || Array.isArray(target[seg])) {
-            throw new Error(`cannot redefine key '${seg}' as table (TOML line ${i + 1})`);
-          }
-          target = target[seg];
+          target = Array.isArray(target[seg]) ? target[seg][target[seg].length - 1] : target[seg];
+          if (!target || typeof target !== 'object') throw new Error(`cannot index into non-table '${seg}' (TOML line ${i + 1})`);
         }
-        setUnique(target, keyPath[keyPath.length - 1], val, `TOML line ${i + 1}`);
+        const last = path[path.length - 1];
+        if (target[last] !== undefined && !Array.isArray(target[last])) {
+          throw new Error(`cannot redefine key '${last}' as array of tables (TOML line ${i + 1})`);
+        }
+        if (!Array.isArray(target[last])) target[last] = [];
+        const item = safeObj();
+        target[last].push(item);
+        current = item;
         continue;
       }
-    }
 
-    let line = stripComment(rawLine).trim();
-    if (!line) continue;
-    while ((line.match(/\[/g) || []).length > (line.match(/\]/g) || []).length && i + 1 < lines.length) {
-      line += ' ' + stripComment(lines[++i]).trim();
-    }
-
-    if (line.startsWith('[[') && line.endsWith(']]')) {
-      const path = parseTomlKeyPath(line.slice(2, -2).trim());
-      let target = root;
-      for (let k = 0; k < path.length - 1; k++) {
-        const seg = path[k];
-        if (target[seg] === undefined) target[seg] = safeObj();
-        target = Array.isArray(target[seg]) ? target[seg][target[seg].length - 1] : target[seg];
-        if (!target || typeof target !== 'object') throw new Error(`cannot index into non-table '${seg}' (TOML line ${i + 1})`);
-      }
-      const last = path[path.length - 1];
-      if (target[last] !== undefined && !Array.isArray(target[last])) {
-        throw new Error(`cannot redefine key '${last}' as array of tables (TOML line ${i + 1})`);
-      }
-      if (!Array.isArray(target[last])) target[last] = [];
-      const item = safeObj();
-      target[last].push(item);
-      current = item;
-      continue;
-    }
-
-    if (line.startsWith('[') && line.endsWith(']')) {
-      const path = parseTomlKeyPath(line.slice(1, -1).trim());
-      const fullKey = path.join('.');
-      if (definedTables.has(fullKey)) throw new Error(`duplicate TOML table '[${fullKey}]' (line ${i + 1})`);
-      definedTables.add(fullKey);
-      let target = root;
-      for (const seg of path) {
-        if (target[seg] === undefined) target[seg] = safeObj();
-        else if (typeof target[seg] !== 'object' || target[seg] === null) {
-          throw new Error(`cannot redefine scalar '${seg}' as table (TOML line ${i + 1})`);
+      if (line.startsWith('[') && line.endsWith(']')) {
+        const path = parseTomlKeyPath(line.slice(1, -1).trim());
+        let target = root;
+        for (let k = 0; k < path.length; k++) {
+          const seg = path[k];
+          const isLast = k === path.length - 1;
+          if (target[seg] === undefined) {
+            target[seg] = safeObj();
+          } else if (typeof target[seg] !== 'object' || target[seg] === null) {
+            throw new Error(`cannot redefine scalar '${seg}' as table (TOML line ${i + 1})`);
+          } else if (isLast && Array.isArray(target[seg])) {
+            throw new Error(`cannot redefine array of tables '${seg}' as table (TOML line ${i + 1})`);
+          }
+          target = Array.isArray(target[seg]) ? target[seg][target[seg].length - 1] : target[seg];
         }
-        target = Array.isArray(target[seg]) ? target[seg][target[seg].length - 1] : target[seg];
+        if (explicitTables.has(target)) {
+          throw new Error(`duplicate TOML table '[${path.join('.')}]' (line ${i + 1})`);
+        }
+        explicitTables.add(target);
+        current = target;
+        continue;
       }
-      current = target;
-      continue;
+      throw new Error(`invalid TOML table header on line ${i + 1}: ${line}`);
     }
 
-    const eq = line.indexOf('=');
-    if (eq < 0) throw new Error(`invalid TOML line ${i + 1}: ${line}`);
-    const keyPath = parseTomlKeyPath(line.slice(0, eq).trim());
+    const eq = findTomlEq(rawLine);
+    if (eq < 0) throw new Error(`invalid TOML line ${i + 1}: ${trimmedRaw}`);
+    const keyPath = parseTomlKeyPath(rawLine.slice(0, eq).trim());
+    const { rhs, endIdx } = scanTomlRhs(lines, i, rawLine.slice(eq + 1));
+    i = endIdx;
+
     let target = current;
     for (let k = 0; k < keyPath.length - 1; k++) {
       const seg = keyPath[k];
@@ -894,7 +1010,7 @@ function parseToml(text) {
       }
       target = target[seg];
     }
-    setUnique(target, keyPath[keyPath.length - 1], parseTomlValue(line.slice(eq + 1)), `TOML line ${i + 1}`);
+    setUnique(target, keyPath[keyPath.length - 1], parseTomlValue(rhs), `TOML line ${i + 1}`);
   }
   return root;
 }
@@ -944,7 +1060,7 @@ function formatMdTable(data) {
   if (!Array.isArray(data) || !data.length) throw new Error('Markdown table output requires a non-empty JSON array');
   const esc = (v) => String(v == null ? '' : (typeof v === 'object' ? JSON.stringify(v) : v)).replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
   if (Array.isArray(data[0])) {
-    const cols = Math.max(...data.map((r) => r.length), 1);
+    const cols = maxRowLen(data, 1);
     const norm = data.map((r) => Array.from({ length: cols }, (_, i) => esc(r[i] ?? '')));
     return [
       '| ' + norm[0].join(' | ') + ' |',

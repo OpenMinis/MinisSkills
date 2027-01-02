@@ -77,7 +77,8 @@ function createRuntime() {
       },
       async writeFile(p, data, opts = {}) {
         await nfs.writeFile(p, typeof data === 'string' ? te.encode(data) : data);
-        if (opts && opts.executable) await nfs.chmod(p, 0o755);
+        if (opts && opts.mode !== undefined) await nfs.chmod(p, opts.mode);
+        else if (opts && opts.executable) await nfs.chmod(p, 0o755);
       },
       async rm(p) {
         await nfs.rm(p, { force: true });
@@ -131,6 +132,7 @@ function createRuntime() {
       const e = Math.max(s, Math.min(all.length, s + Math.max(0, length)));
       return all.subarray(s, e);
     },
+    // LiteShell MemFS/WebDAV has no POSIX chmod/mode API; executable/mode bits are preserved on Node.js only.
     writeFile: (p, data) => fs.writeFile(p, data),
     rm: (p) => fs.rm(p, { force: true }),
     async readStdinBytes(maxBytes = 16 * 1024 * 1024) {
@@ -193,6 +195,9 @@ async function assertNoSymlinkAncestors(rt, destRoot, rel) {
     const st = await rt.stat(cur);
     if (st && st.isSymlink) {
       throw new Error(`refusing to traverse or overwrite symlink: ${cur}`);
+    }
+    if (i < segs.length - 1 && st && !st.isDir) {
+      throw new Error(`parent path exists and is not a directory: ${cur}`);
     }
   }
 }
@@ -381,7 +386,7 @@ function parseUnifiedDiff(text) {
       i++;
       let renameFrom = null, renameTo = null;
       let oldPath = null, newPath = null;
-      let isNewMode = false, isDelMode = false, isModeChange = false;
+      let newFileMode = null, delFileMode = null, oldMode = null, newMode = null;
 
       while (i < lines.length && !lines[i].startsWith('diff --git ')) {
         const l = lines[i];
@@ -399,9 +404,10 @@ function parseUnifiedDiff(text) {
         }
         if (l.startsWith('rename from ')) { renameFrom = l.slice(12); i++; continue; }
         if (l.startsWith('rename to ')) { renameTo = l.slice(10); i++; continue; }
-        if (l.startsWith('new file mode ')) { isNewMode = true; i++; continue; }
-        if (l.startsWith('deleted file mode ')) { isDelMode = true; i++; continue; }
-        if (l.startsWith('old mode ') || l.startsWith('new mode ')) { isModeChange = true; i++; continue; }
+        if (l.startsWith('new file mode ')) { newFileMode = l.slice(14).trim(); i++; continue; }
+        if (l.startsWith('deleted file mode ')) { delFileMode = l.slice(18).trim(); i++; continue; }
+        if (l.startsWith('old mode ')) { oldMode = l.slice(9).trim(); i++; continue; }
+        if (l.startsWith('new mode ')) { newMode = l.slice(9).trim(); i++; continue; }
         if (l.startsWith('similarity index ') || l.startsWith('dissimilarity index ') || l.startsWith('index ')) {
           i++; continue;
         }
@@ -420,10 +426,14 @@ function parseUnifiedDiff(text) {
             newPath: renameTo !== null ? renameTo : newPath,
             pathsStripped: renameFrom !== null && renameTo !== null,
             isRename: renameFrom !== null || renameTo !== null,
+            oldMode,
+            newMode,
+            newFileMode,
+            delFileMode,
             hunks,
           });
           renameFrom = null; renameTo = null; oldPath = null; newPath = null;
-          isNewMode = false; isDelMode = false; isModeChange = false;
+          newFileMode = null; delFileMode = null; oldMode = null; newMode = null;
           break;
         }
         if (l === '') { i++; continue; }
@@ -440,11 +450,15 @@ function parseUnifiedDiff(text) {
           newPath: renameTo,
           pathsStripped: true,
           isRename: true,
+          oldMode,
+          newMode,
+          newFileMode,
+          delFileMode,
           hunks: [],
         });
-      } else if (isModeChange) {
+      } else if (oldMode !== null || newMode !== null) {
         throw new Error('mode-only git diff changes without hunks are not supported');
-      } else if (isNewMode || isDelMode) {
+      } else if (newFileMode !== null || delFileMode !== null) {
         throw new Error('empty-file git create/delete diffs without hunks are not supported');
       }
       continue;
@@ -462,11 +476,21 @@ function parseUnifiedDiff(text) {
     const { hunks, nextIdx } = parseHunksAt(lines, i);
     i = nextIdx;
     if (!hunks.length) throw new Error(`no hunks found for file header '${oldPath}' -> '${newPath}'`);
-    patches.push({ oldPath, newPath, pathsStripped: false, isRename: false, hunks });
+    patches.push({
+      oldPath, newPath, pathsStripped: false, isRename: false,
+      oldMode: null, newMode: null, newFileMode: null, delFileMode: null, hunks,
+    });
   }
 
   if (!patches.length) throw new Error('no valid unified diff patches found');
   return patches;
+}
+
+function parseGitFileMode(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (raw === '100755') return 0o755;
+  if (raw === '100644') return 0o644;
+  throw new Error(`unsupported git file mode '${raw}' (only 100644 and 100755 are supported)`);
 }
 
 function reversePatch(p) {
@@ -475,6 +499,10 @@ function reversePatch(p) {
     newPath: p.oldPath,
     pathsStripped: p.pathsStripped,
     isRename: p.isRename,
+    oldMode: p.newMode,
+    newMode: p.oldMode,
+    newFileMode: p.delFileMode,
+    delFileMode: p.newFileMode,
     hunks: p.hunks.map((h) => ({
       oldStart: h.newStart,
       oldCount: h.newCount,
@@ -558,9 +586,45 @@ async function main(rt) {
   const rawPatches = parseUnifiedDiff(diffText);
   const patches = reverse ? rawPatches.map(reversePatch) : rawPatches;
 
-  // Phase 1: Validate all paths and compute patched contents in memory (atomic fail-closed)
+  // Phase 1: Validate all paths, modes, and compute patched contents in memory before touching disk
   const ops = [];
   const touchedTargets = new Set();
+  const plannedFiles = new Set();
+  const plannedDirs = new Set();
+
+  const registerPlannedTarget = (rel) => {
+    const segs = rel.split('/').filter(Boolean);
+    let prefix = '';
+    for (let i = 0; i < segs.length - 1; i++) {
+      prefix = prefix ? `${prefix}/${segs[i]}` : segs[i];
+      if (plannedFiles.has(prefix)) throw new Error(`patch file/directory path conflict: '${prefix}'`);
+      plannedDirs.add(prefix);
+    }
+    if (plannedDirs.has(rel)) throw new Error(`patch file/directory path conflict: '${rel}'`);
+    plannedFiles.add(rel);
+  };
+
+  const resolvePatchMode = (p, existingSt, isCreate) => {
+    const hasExplicitChange = p.oldMode !== null || p.newMode !== null;
+    if (hasExplicitChange) {
+      const oldM = parseGitFileMode(p.oldMode);
+      const newM = parseGitFileMode(p.newMode);
+      if (oldM !== null && newM !== null && oldM !== newM) {
+        if (!rt.isNode) {
+          throw new Error(`git mode change (${p.oldMode} -> ${p.newMode}) is not supported on LiteShell (no POSIX chmod)`);
+        }
+        return { mode: newM, executable: newM === 0o755 };
+      }
+      if (newM !== null) {
+        return { mode: rt.isNode ? newM : undefined, executable: newM === 0o755 };
+      }
+    }
+    if (isCreate && p.newFileMode !== null) {
+      const createM = parseGitFileMode(p.newFileMode);
+      return { mode: rt.isNode ? createM : undefined, executable: createM === 0o755 };
+    }
+    return { mode: undefined, executable: Boolean(existingSt && existingSt.mode && (existingSt.mode & 0o111)) };
+  };
 
   for (const p of patches) {
     const oldRelRaw = stripPathPrefix(p.oldPath, stripCount, p.pathsStripped);
@@ -579,6 +643,7 @@ async function main(rt) {
       const absNew = resolveContained(rt, baseDir, newRel);
       await assertNoSymlinkAncestors(rt, baseDir, oldRel);
       await assertNoSymlinkAncestors(rt, baseDir, newRel);
+      registerPlannedTarget(newRel);
 
       if (touchedTargets.has(absOld) || touchedTargets.has(absNew)) {
         throw new Error(`conflicting multiple patch operations on '${oldRel}' -> '${newRel}'`);
@@ -594,6 +659,7 @@ async function main(rt) {
       const newSt = await rt.stat(absNew);
       if (newSt) throw new Error(`refusing to overwrite existing rename target: ${newRel}`);
 
+      const modeOpts = resolvePatchMode(p, oldSt, false);
       const orig = p.hunks.length ? await rt.readText(absOld) : null;
       const updated = p.hunks.length ? applyHunksToContent(orig, p.hunks, oldRel) : await rt.readFile(absOld);
       ops.push({
@@ -603,7 +669,7 @@ async function main(rt) {
         absOld,
         absTarget: absNew,
         updated,
-        isExec: Boolean(oldSt.mode && (oldSt.mode & 0o111)),
+        modeOpts,
         hunkCount: p.hunks.length,
       });
       continue;
@@ -614,6 +680,7 @@ async function main(rt) {
     if (!rel) throw new Error(`unsafe empty patch target: ${relRaw}`);
     const absTarget = resolveContained(rt, baseDir, rel);
     await assertNoSymlinkAncestors(rt, baseDir, rel);
+    if (!isDelete) registerPlannedTarget(rel);
 
     if (touchedTargets.has(absTarget)) {
       throw new Error(`conflicting multiple patch operations on '${rel}'`);
@@ -632,18 +699,22 @@ async function main(rt) {
       orig = await rt.readText(absTarget);
     }
 
+    const modeOpts = isDelete ? null : resolvePatchMode(p, st, isCreate);
     const updated = applyHunksToContent(orig, p.hunks, rel);
+    if (isDelete && updated !== '') {
+      throw new Error(`refusing to delete '${rel}': patch hunks do not remove all file contents`);
+    }
     ops.push({
       kind: isDelete ? 'delete' : isCreate ? 'create' : 'modify',
       rel,
       absTarget,
       updated,
-      isExec: Boolean(st && st.mode && (st.mode & 0o111)),
+      modeOpts,
       hunkCount: p.hunks.length,
     });
   }
 
-  // Phase 2: Commit writes only when all hunks and renames across all files succeeded
+  // Phase 2: Commit validated writes
   if (!checkOnly) {
     for (const op of ops) {
       if (op.kind === 'delete') {
@@ -651,12 +722,12 @@ async function main(rt) {
       } else if (op.kind === 'rename') {
         const parent = op.absTarget.slice(0, op.absTarget.lastIndexOf('/')) || '/';
         await rt.mkdir(parent, { recursive: true });
-        await rt.writeFile(op.absTarget, op.updated, { executable: op.isExec });
+        await rt.writeFile(op.absTarget, op.updated, op.modeOpts);
         await rt.rm(op.absOld);
       } else {
         const parent = op.absTarget.slice(0, op.absTarget.lastIndexOf('/')) || '/';
         await rt.mkdir(parent, { recursive: true });
-        await rt.writeFile(op.absTarget, op.updated, { executable: op.isExec });
+        await rt.writeFile(op.absTarget, op.updated, op.modeOpts);
       }
     }
   }
